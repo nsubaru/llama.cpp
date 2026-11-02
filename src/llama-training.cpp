@@ -214,7 +214,7 @@ static llama_adapter_training * training_init_graph(llama_model * model, llama_a
                 throw std::runtime_error(std::string("CPU training operation unsupported: ") + ggml_op_name(ggml_graph_node(graph, i)->op));
             }
         }
-        t->plan = ggml_graph_plan(graph, params.n_threads, nullptr);
+        t->plan = ggml_graph_plan(graph, params.n_threads, params.threadpool);
         t->workspace = checked_add(metadata, ggml_backend_alloc_ctx_tensors_from_buft_size(ctx, ggml_backend_cpu_buffer_type()));
         t->workspace = checked_add(t->workspace, t->plan.work_size);
         t->workspace = checked_add(t->workspace, params.n_tokens*(sizeof(llama_token) + sizeof(llama_pos)));

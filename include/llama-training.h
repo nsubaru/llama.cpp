@@ -26,6 +26,7 @@ extern "C" {
         uint32_t n_tokens;             // Fixed sequence length; no truncation or padding is performed.
         int32_t n_threads;             // Positive CPU worker count.
         size_t workspace_budget_bytes; // Graph metadata, tensor buffers and compute scratch; excludes borrowed model/adapter and C++ container overhead.
+        struct ggml_threadpool * threadpool; // Optional borrowed pool, including for checkpointed stages; must outlive training.
     };
 
     // Create a full reference forward/backward graph, retaining all intermediate activations.
