@@ -52,6 +52,7 @@ struct llama_adapter_training {
     std::vector<float> boundary, upstream;
     std::vector<std::vector<float>> boundaries;
     size_t retained_workspace = 0;
+    uint32_t output_tile_tokens = 0;
 };
 
 static float compute_checkpointed(llama_adapter_training * t, const llama_token * tokens, const llama_token * labels,
@@ -83,8 +84,9 @@ static void validate_training_model(llama_model * model, llama_adapter_lora * ad
     if (model->arch != LLM_ARCH_QWEN3NEXT || h.n_layer() == 0 || h.n_layer() > 128 || h.n_expert_groups > 1) {
         throw std::runtime_error("CPU adapter training supports Qwen3Next trunk layers without expert groups");
     }
-    if (params.n_tokens == 0 || params.n_tokens > h.n_ctx_train || params.n_tokens > 16384 || params.n_threads <= 0 || params.n_threads > 1024) {
-        throw std::runtime_error("invalid complete sequence length or CPU thread count");
+    if (params.n_tokens == 0 || params.n_tokens > h.n_ctx_train || params.n_tokens > 16384 || params.n_threads <= 0 || params.n_threads > 1024 ||
+            params.output_tile_tokens > params.n_tokens) {
+        throw std::runtime_error("invalid complete sequence length, output tile or CPU thread count");
     }
     if ((h.rope_scaling_type_train != LLAMA_ROPE_SCALING_TYPE_NONE && h.rope_scaling_type_train != LLAMA_ROPE_SCALING_TYPE_LINEAR) ||
             h.yarn_ext_factor > 0 || h.yarn_attn_factor != 1.0f || h.rope_attn_factor != 1.0f || h.rope_type != LLAMA_ROPE_TYPE_NEOX) {
@@ -270,12 +272,23 @@ llama_adapter_training * llama_adapter_training_init_checkpointed_ex(llama_model
         auto stage_params = params;
         stage_params.workspace_budget_bytes -= retained;
         size_t peak = 0;
+        uint32_t output_tile_tokens = params.output_tile_tokens ? params.output_tile_tokens : params.n_tokens;
         std::set<std::string> connected;
         for (uint32_t layer = 0; layer <= model->hparams.n_layer(); ++layer) {
             char reason[256];
             llama_adapter_training_failure stage_failure;
-            std::unique_ptr<llama_adapter_training> stage(training_init_graph(model, adapter, stage_params, layer, reason, sizeof(reason), false, &stage_failure));
+            const bool head = layer == model->hparams.n_layer();
+            std::unique_ptr<llama_adapter_training> stage;
+            for (;;) {
+                stage.reset(training_init_graph(model, adapter, stage_params, layer, reason, sizeof(reason), false,
+                    &stage_failure, head ? output_tile_tokens : 0));
+                if (stage || !head || stage_failure != LLAMA_ADAPTER_TRAINING_FAILURE_RESOURCE_EXHAUSTED || output_tile_tokens == 1) break;
+                fprintf(stderr, "adapter training: output-head preflight retry, %u -> %u supervised positions, %u complete tokens\n",
+                    output_tile_tokens, (output_tile_tokens + 1)/2, params.n_tokens);
+                output_tile_tokens = (output_tile_tokens + 1)/2;
+            }
             if (!stage) throw training_failure(stage_failure, std::string("layer preflight: ")+reason);
+            if (head && !stage->gradients.empty()) throw std::runtime_error("tiled training requires a frozen output head");
             peak = std::max(peak, stage->workspace);
             for (const auto & entry : stage->gradients) {
                 if (!connected.insert(entry.first).second) throw std::runtime_error("adapter parameter is shared across training stages");
@@ -286,6 +299,7 @@ llama_adapter_training * llama_adapter_training_init_checkpointed_ex(llama_model
         t->error.reserve(512);
         t->model = model; t->adapter = adapter; t->config = params; t->checkpointed = true;
         t->retained_workspace = retained; t->workspace = checked_add(retained, peak);
+        t->output_tile_tokens = output_tile_tokens;
         if (store) t->store = *store;
         t->boundary.resize(elements); t->upstream.resize(elements);
         if (!store) {
@@ -337,12 +351,12 @@ static float compute_checkpointed(llama_adapter_training * t, const llama_token 
         }
         for (float value : t->boundary) if (!std::isfinite(value)) throw std::runtime_error("nonfinite activation checkpoint");
     };
-    auto build = [&](uint32_t layer) {
+    auto build = [&](uint32_t layer, uint32_t head_tokens = 0) {
         cancelled();
         char reason[256];
         llama_adapter_training_failure stage_failure;
         std::unique_ptr<llama_adapter_training> stage(training_init_graph(t->model, t->adapter, stage_params, layer, reason, sizeof(reason),
-            true, &stage_failure, layer == layers ? output_tokens : 0));
+            true, &stage_failure, head_tokens));
         if (!stage) throw training_failure(stage_failure, std::string("layer execution: ")+reason);
         std::copy(tokens, tokens+t->config.n_tokens, stage->tokens.begin());
         stage->result->set_inputs(&stage->graph_params.ubatch);
@@ -379,14 +393,40 @@ static float compute_checkpointed(llama_adapter_training * t, const llama_token 
             }
         }
     }
-    float loss;
-    {
-        auto head = build(layers);
-        ggml_backend_tensor_set(head->result->t_training_output_ids, output_ids.data(), 0, output_tokens*sizeof(int32_t));
-        ggml_backend_tensor_set(head->labels, output_labels.data(), 0, output_tokens*sizeof(llama_token));
-        execute(head.get(), gradients);
-        loss = *(float *) head->loss->data;
-        if (gradients) copy_gradients(head.get());
+    float loss = NAN;
+    for (;;) {
+        // A failed tile has not reached the optimizer. Rebuild the complete head
+        // objective with a smaller tile, resetting every partial head derivative.
+        std::fill(t->upstream.begin(), t->upstream.end(), 0.0f);
+        double weighted_loss = 0;
+        try {
+            for (uint32_t offset = 0; offset < output_tokens;) {
+                const uint32_t count = std::min(t->output_tile_tokens, output_tokens - offset);
+                auto head = build(layers, count);
+                ggml_backend_tensor_set(head->result->t_training_output_ids, output_ids.data()+offset, 0, count*sizeof(int32_t));
+                ggml_backend_tensor_set(head->labels, output_labels.data()+offset, 0, count*sizeof(llama_token));
+                execute(head.get(), gradients);
+                const float tile_loss = *(float *) head->loss->data;
+                if (!std::isfinite(tile_loss)) throw std::runtime_error("nonfinite output tile loss");
+                weighted_loss += (double) tile_loss*count;
+                if (gradients) {
+                    // The frozen head scatters into the complete boundary. Weight its
+                    // per-tile mean by label count before propagating through layers.
+                    const auto * input = (const float *) head->input_gradient->data;
+                    const float scale = (float) count/output_tokens;
+                    for (size_t i = 0; i < t->upstream.size(); ++i) t->upstream[i] += input[i]*scale;
+                }
+                offset += count;
+            }
+            loss = (float) (weighted_loss/output_tokens);
+            break;
+        } catch (const training_failure & e) {
+            const uint32_t failed_tile_tokens = std::min(t->output_tile_tokens, output_tokens);
+            if (e.code != LLAMA_ADAPTER_TRAINING_FAILURE_RESOURCE_EXHAUSTED || failed_tile_tokens == 1) throw;
+            fprintf(stderr, "adapter training: output-head allocation retry, %u -> %u supervised positions, %u complete tokens\n",
+                failed_tile_tokens, (failed_tile_tokens + 1)/2, t->config.n_tokens);
+            t->output_tile_tokens = (failed_tile_tokens + 1)/2;
+        }
     }
     if (!gradients) return loss;
     for (int layer = (int) layers-1; layer >= 0; --layer) {
@@ -403,6 +443,10 @@ static float compute_checkpointed(llama_adapter_training * t, const llama_token 
 void llama_adapter_training_free(llama_adapter_training * training) { delete training; }
 
 size_t llama_adapter_training_workspace_size(const llama_adapter_training * training) { return training ? training->workspace : 0; }
+
+uint32_t llama_adapter_training_output_tile_tokens(const llama_adapter_training * training) {
+    return training && training->checkpointed ? training->output_tile_tokens : 0;
+}
 
 size_t llama_adapter_training_checkpoint_size(const llama_adapter_training * training) {
     return training && training->checkpointed ? training->boundary.size()*sizeof(float)*(training->model->hparams.n_layer()-1) : 0;

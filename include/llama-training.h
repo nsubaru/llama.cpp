@@ -27,6 +27,7 @@ extern "C" {
         int32_t n_threads;             // Positive CPU worker count.
         size_t workspace_budget_bytes; // Graph metadata, tensor buffers and compute scratch; excludes borrowed model/adapter and C++ container overhead.
         struct ggml_threadpool * threadpool; // Optional borrowed pool, including for checkpointed stages; must outlive training.
+        uint32_t output_tile_tokens;   // Checkpointed head: maximum supervised positions per tile; zero starts with the complete sequence.
     };
 
     // Create a full reference forward/backward graph, retaining all intermediate activations.
@@ -54,7 +55,9 @@ extern "C" {
     // Recompute one complete layer at a time during backward; no sequence or attention context is shortened.
     // A null store retains only layer boundaries in RAM and charges them to the workspace budget.
     // An external store permits disk-backed boundaries; its memory and disk budgets are outside this API's workspace count.
-    // Preflight checks every layer/head workspace. Model/adapter/callback lifetimes and exclusive access remain caller-owned.
+    // Preflight checks every layer/head workspace. Head tiles shrink on resource exhaustion, down to one supervised position.
+    // All labels contribute to the same mean loss; decoder layers still process the complete sequence.
+    // Model/adapter/callback lifetimes and exclusive access remain caller-owned.
     LLAMA_API struct llama_adapter_training * llama_adapter_training_init_checkpointed(
             struct llama_model * model, struct llama_adapter_lora * adapter,
             struct llama_adapter_training_params params, const struct llama_adapter_checkpoint_store * store,
@@ -71,6 +74,10 @@ extern "C" {
 
     // Charged workspace bytes. This is not resident memory or process commit; mapped base pages are excluded.
     LLAMA_API size_t llama_adapter_training_workspace_size(const struct llama_adapter_training * training);
+
+    // Effective maximum supervised positions per checkpointed output-head tile; zero for the full reference or NULL.
+    // May decrease after a recoverable head allocation failure; no tokens or labels are omitted.
+    LLAMA_API uint32_t llama_adapter_training_output_tile_tokens(const struct llama_adapter_training * training);
 
     // Maximum layer-boundary payload bytes, in RAM or the external store; zero for the full reference.
     // External store metadata, alignment and atomic-write space must be reserved separately by the caller.

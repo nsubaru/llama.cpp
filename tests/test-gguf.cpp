@@ -17,10 +17,12 @@
 #endif
 #include "ggml-backend.h"
 #include "../ggml/src/ggml-impl.h"
+#include "../ggml/src/ggml-backend-impl.h"
 #include "gguf.h"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -2197,19 +2199,47 @@ static std::pair<int, int> test_concat_gradients() {
     return {pass, 4};
 }
 
+// Scoped failure at the real CPU buffer boundary; production training has no test hook.
+// The harness creates graphs sequentially while this override is installed.
+struct cpu_buffer_failure {
+    using allocator = ggml_backend_buffer_t (*)(ggml_backend_buffer_type_t, size_t);
+    static inline cpu_buffer_failure * active = nullptr;
+    allocator original;
+    std::atomic<uint32_t> calls{0};
+    uint32_t fail_at;
+    uint32_t failures = 0;
+    explicit cpu_buffer_failure(uint32_t fail_at) :
+            original(ggml_backend_cpu_buffer_type()->iface.alloc_buffer), fail_at(fail_at) {
+        GGML_ASSERT(!active);
+        active = this;
+        ggml_backend_cpu_buffer_type()->iface.alloc_buffer = allocate;
+    }
+    ~cpu_buffer_failure() {
+        ggml_backend_cpu_buffer_type()->iface.alloc_buffer = original;
+        active = nullptr;
+    }
+    static ggml_backend_buffer_t allocate(ggml_backend_buffer_type_t type, size_t size) {
+        auto & fault = *active;
+        if (++fault.calls == fault.fail_at) { ++fault.failures; return nullptr; }
+        return fault.original(type, size);
+    }
+};
+
 static std::pair<int, int> test_qwen_training() {
     int pass = 0, total = 0;
     auto check = [&](bool value, const char * label) {
         ++total; pass += value;
         fprintf(stdout, "Qwen training %s: %s\n", label, value ? "OK" : "FAIL");
     };
-    for (bool mixed : {false, true}) {
+    for (int variant : {0, 1, 2}) {
+        const bool mixed = variant == 1;
         const int embd = mixed ? 256 : 32;
+        const uint32_t vocab = variant == 2 ? 16384 : 8;
         auto * ctx = ggml_init({1024*1024, nullptr, true});
         auto * meta = gguf_init_empty();
         gguf_set_val_str(meta, "general.architecture", "qwen3next");
         gguf_set_val_str(meta, "tokenizer.ggml.model", "none");
-        for (auto setting : {std::pair<const char *, uint32_t>{"vocab_size", 8}, {"context_length", 64},
+        for (auto setting : {std::pair<const char *, uint32_t>{"vocab_size", vocab}, {"context_length", 64},
                 {"embedding_length", (uint32_t) embd}, {"block_count", 3}, {"feed_forward_length", (uint32_t) embd},
                 {"expert_count", 4}, {"expert_used_count", 2}, {"expert_feed_forward_length", (uint32_t) embd},
                 {"expert_shared_feed_forward_length", (uint32_t) embd}, {"attention.head_count", 2}, {"attention.head_count_kv", 1},
@@ -2230,8 +2260,8 @@ static std::pair<int, int> test_qwen_training() {
             ggml_set_name(t, name.c_str());
             gguf_add_tensor(meta, t);
         };
-        tensor("token_embd.weight", embd, 8);
-        tensor("output.weight", embd, 8);
+        tensor("token_embd.weight", embd, vocab);
+        tensor("output.weight", embd, vocab);
         tensor("output_norm.weight", embd);
         std::vector<std::string> targets;
         for (int il = 0; il < 3; ++il) {
@@ -2371,9 +2401,9 @@ static std::pair<int, int> test_qwen_training() {
             double expected_loss = 0;
             for (int i = 0; success && i < 4; ++i) if (labels[i] >= 0) {
                 const float * logits = llama_get_logits_ith(inference, i);
-                const float max = *std::max_element(logits, logits+8);
+                const float max = *std::max_element(logits, logits+vocab);
                 double sum = 0;
-                for (int j = 0; j < 8; ++j) sum += exp((double) logits[j] - max);
+                for (uint32_t j = 0; j < vocab; ++j) sum += exp((double) logits[j] - max);
                 expected_loss += log(sum) + max - logits[labels[i]];
             }
             llama_batch_free(batch);
@@ -2389,7 +2419,7 @@ static std::pair<int, int> test_qwen_training() {
             abort_count >= 4 && llama_adapter_training_gradient(training, first->name, nullptr, 0) == 0, "cancellation during graph execution");
         llama_token invalid_labels[] = {-1, -1, -1, -1};
         check(!llama_adapter_training_compute(training, tokens, invalid_labels, &loss, nullptr, nullptr), "reject entirely masked sequence");
-        invalid_labels[0] = 8;
+        invalid_labels[0] = vocab;
         check(!llama_adapter_training_compute(training, tokens, invalid_labels, &loss, nullptr, nullptr), "reject invalid target token");
         check(llama_adapter_training_failure_code(training) == LLAMA_ADAPTER_TRAINING_FAILURE_INVALID, "invalid label failure classification");
         check(llama_adapter_training_compute(training, tokens, labels, &loss, nullptr, nullptr) && loss == first_loss, "repeat starts with fresh recurrent state");
@@ -2497,6 +2527,72 @@ static std::pair<int, int> test_qwen_training() {
         store.fail_clear = false;
         check(equivalent(spilled), "fresh checkpointed run recovers after failed attempts");
         check(llama_adapter_training_failure_code(spilled) == LLAMA_ADAPTER_TRAINING_FAILURE_NONE, "checkpointed success clears failure classification");
+        auto tiled_config = config;
+        tiled_config.output_tile_tokens = 1;
+        auto * tiled_one = llama_adapter_training_init_checkpointed(model, adapter, tiled_config, &disk, error, sizeof(error));
+        tiled_config.output_tile_tokens = 2;
+        auto * tiled_two = llama_adapter_training_init_checkpointed(model, adapter, tiled_config, &disk, error, sizeof(error));
+        check(tiled_one && tiled_two && llama_adapter_training_output_tile_tokens(tiled_one) == 1 &&
+            llama_adapter_training_output_tile_tokens(tiled_two) == 2 && llama_adapter_training_output_tile_tokens(training) == 0 &&
+            llama_adapter_training_output_tile_tokens(nullptr) == 0, "explicit output tiles preserve reference mode");
+        auto * allocation_retry = llama_adapter_training_init_checkpointed(model, adapter, tiled_config, &disk, error, sizeof(error));
+        {
+            // Three decoder allocations, then two head tiles: refuse the second
+            // tile after the first already contributed to the head derivative.
+            cpu_buffer_failure fault(5);
+            check(equivalent(allocation_retry) && fault.failures == 1 &&
+                llama_adapter_training_output_tile_tokens(allocation_retry) == 1 && store.files.empty(),
+                "head allocation retry clears partial loss and derivatives before smaller tiles");
+        }
+        const std::string tile_binding(64, 'e');
+        auto * tile_optimizer = llama_adapter_optimizer_init(adapter, llama_adapter_optimizer_default_params(),
+            tile_binding.c_str(), error, sizeof(error));
+        check(tile_optimizer && llama_adapter_optimizer_accumulate(tile_optimizer, allocation_retry) &&
+            llama_adapter_optimizer_pending_tokens(tile_optimizer) == 3 &&
+            !llama_adapter_optimizer_accumulate(tile_optimizer, allocation_retry) &&
+            llama_adapter_optimizer_pending_tokens(tile_optimizer) == 3 && llama_adapter_optimizer_step_count(tile_optimizer) == 0,
+            "retried tiles accumulate exactly one complete sequence with its original label count");
+        llama_adapter_optimizer_free(tile_optimizer);
+        llama_adapter_training_free(allocation_retry);
+        auto * single_label = llama_adapter_training_init_checkpointed(model, adapter, config, &disk, error, sizeof(error));
+        {
+            const llama_token one_label[] = {-1, -1, -1, 5};
+            cpu_buffer_failure fault(4);
+            check(single_label && !llama_adapter_training_compute(single_label, tokens, one_label, &loss, nullptr, nullptr) &&
+                fault.failures == 1 && llama_adapter_training_failure_code(single_label) == LLAMA_ADAPTER_TRAINING_FAILURE_RESOURCE_EXHAUSTED &&
+                llama_adapter_training_output_tile_tokens(single_label) == config.n_tokens && store.files.empty() &&
+                llama_adapter_training_gradient(single_label, first->name, nullptr, 0) == 0,
+                "single-position allocation failure cannot retry an unchanged tile or omit its only label");
+        }
+        llama_adapter_training_free(single_label);
+        if (tiled_two) {
+            cpu_buffer_failure fault(0);
+            check(!llama_adapter_training_compute(tiled_two, tokens, labels, &loss, [](void * data) {
+                return ((cpu_buffer_failure *) data)->calls.load() >= 5;
+            }, &fault) && llama_adapter_training_failure_code(tiled_two) == LLAMA_ADAPTER_TRAINING_FAILURE_CANCELLED &&
+                llama_adapter_training_output_tile_tokens(tiled_two) == 2 && store.files.empty() &&
+                llama_adapter_training_gradient(tiled_two, first->name, nullptr, 0) == 0,
+                "cancellation during a later head tile is not retried and invalidates partial gradients");
+        }
+        check(equivalent(tiled_two), "fresh tiled run recovers after cancellation");
+        auto invalid_tile = config;
+        invalid_tile.output_tile_tokens = config.n_tokens+1;
+        auto * invalid_tiled = llama_adapter_training_init_checkpointed_ex(model, adapter, invalid_tile, &disk, &failure, error, sizeof(error));
+        check(!invalid_tiled && failure == LLAMA_ADAPTER_TRAINING_FAILURE_INVALID, "reject output tile larger than complete sequence");
+        llama_adapter_training_free(invalid_tiled);
+        if (variant == 2 && tiled_one && recomputed) {
+            // A large vocabulary makes the frozen head, rather than a decoder layer,
+            // determine the peak. No budget, token or objective is changed on retry.
+            const auto tile_budget = llama_adapter_training_workspace_size(tiled_one);
+            check(tile_budget < llama_adapter_training_workspace_size(spilled), "head tiling lowers the conservative workspace bound");
+            auto retry_config = config;
+            retry_config.workspace_budget_bytes = tile_budget;
+            auto * retried = llama_adapter_training_init_checkpointed_ex(model, adapter, retry_config, &disk, &failure, error, sizeof(error));
+            check(retried && failure == LLAMA_ADAPTER_TRAINING_FAILURE_NONE &&
+                llama_adapter_training_output_tile_tokens(retried) == 1 && equivalent(retried),
+                "resource preflight shrinks head tiles without shortening the sequence or changing gradients");
+            llama_adapter_training_free(retried);
+        }
         const llama_token objectives[][4] = {
             {1, -1, -1, -1}, {-1, -1, -1, 0}, {-1, 2, -1, -1},
             {1, -1, 3, -1}, {1, 2, 3, 0}, {-1, -1, -1, 0}
@@ -2504,7 +2600,7 @@ static std::pair<int, int> test_qwen_training() {
         for (const auto & objective : objectives) {
             float dense_loss = NAN;
             check(llama_adapter_training_compute(training, tokens, objective, &dense_loss, nullptr, nullptr), "dense changing-mask objective");
-            for (auto * candidate : {recomputed, spilled}) {
+            for (auto * candidate : {recomputed, spilled, tiled_one, tiled_two}) {
                 float compact_loss = NAN;
                 bool same = candidate && llama_adapter_training_compute(candidate, tokens, objective, &compact_loss, nullptr, nullptr);
                 same &= fabsf(compact_loss-dense_loss) < 2e-6f;
@@ -2528,8 +2624,17 @@ static std::pair<int, int> test_qwen_training() {
             }
         }
         check(llama_adapter_training_compute(training, tokens, labels, &loss, nullptr, nullptr), "restore original dense objective after mask comparisons");
+        llama_adapter_training_free(tiled_one);
+        llama_adapter_training_free(tiled_two);
         llama_adapter_training_free(spilled);
         llama_adapter_training_free(recomputed);
+        if (variant == 2) {
+            check(base == original, "large-vocabulary tiled training preserves the mapped base");
+            llama_adapter_training_free(training);
+            llama_adapter_lora_free(adapter);
+            llama_model_free(model);
+            continue;
+        }
         const char * late_target = "blk.2.attn_output.weight";
         auto * late_adapter = llama_adapter_lora_init_training(model, &late_target, 1, 2, 4, 1);
         auto * late_full = llama_adapter_training_init(model, late_adapter, config, error, sizeof(error));
