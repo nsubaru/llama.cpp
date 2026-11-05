@@ -2673,6 +2673,19 @@ static std::pair<int, int> test_qwen_training() {
         check(export_size && llama_adapter_lora_export_buffer(adapter, exported.data(), export_size) == export_size, "export trained Qwen fixture adapter");
         auto * imported = llama_adapter_lora_init_from_buffer(model, exported.data(), exported.size());
         check(imported && fabs(inference_loss(imported) - loss) < 1e-3, "reimported F16 adapter preserves trained loss");
+        auto * evaluation_adapter = llama_adapter_lora_init_training_from_adapter(imported);
+        check(evaluation_adapter != nullptr, "copy exported values into CPU F32 evaluation parameters");
+        if (evaluation_adapter) {
+            auto * evaluation = llama_adapter_training_init_checkpointed(model, evaluation_adapter, config, nullptr, error, sizeof(error));
+            float exported_loss = 0;
+            check(evaluation && llama_adapter_training_evaluate(evaluation, tokens, labels, &exported_loss, nullptr, nullptr) &&
+                fabs(exported_loss - inference_loss(imported)) < 1e-3, "exported-value masked loss agrees with inference");
+            std::vector<uint8_t> roundtrip(llama_adapter_lora_export_buffer(evaluation_adapter, nullptr, 0));
+            check(llama_adapter_lora_export_buffer(evaluation_adapter, roundtrip.data(), roundtrip.size()) == roundtrip.size() &&
+                roundtrip == exported, "evaluation preserves exported adapter bytes");
+            llama_adapter_training_free(evaluation);
+            llama_adapter_lora_free(evaluation_adapter);
+        }
         llama_adapter_lora_free(imported);
         check(base == original, "mapped base bytes unchanged");
         llama_adapter_training_free(training);
@@ -2804,13 +2817,50 @@ static std::pair<int, int> test_adapter_buffer() {
                 bool close = true;
                 for (int j = 0; j < 64; ++j) close &= fabsf(f32[j] - ((float *) pair.b->data)[j]) < 0.001f;
                 check(close, "export preserves learned weights");
+                auto * copy = llama_adapter_lora_init_training_from_adapter(imported);
+                check(copy != nullptr, "copy loaded F16 adapter");
+                if (copy) {
+                    const auto * copied = copy->ab_map.at(target).b;
+                    check(copied->type == GGML_TYPE_F32 && (copied->flags & GGML_TENSOR_FLAG_PARAM) &&
+                        ggml_backend_buffer_is_host(copied->buffer) && memcmp(copied->data, f32, sizeof(f32)) == 0,
+                        "copy expands exact F16 values into independent trainable CPU parameters");
+                    ((float *) copied->data)[0] += 1.0f;
+                    std::vector<uint8_t> unchanged(size);
+                    check(llama_adapter_lora_export_buffer(imported, unchanged.data(), unchanged.size()) == size && unchanged == bytes,
+                        "editing the copy leaves source adapter unchanged");
+                    llama_adapter_lora_free(copy);
+                }
+                const auto active = model->loras.size();
+                const float saved_alpha = imported->alpha;
+                for (float alpha : {0.0f, -1.0f, std::numeric_limits<float>::quiet_NaN()}) {
+                    imported->alpha = alpha;
+                    check(!llama_adapter_lora_init_training_from_adapter(imported) && model->loras.size() == active,
+                        "invalid copy alpha leaves no registered adapter");
+                }
+                imported->alpha = saved_alpha;
+                imported->alora_invocation_tokens = {1};
+                check(!llama_adapter_lora_init_training_from_adapter(imported), "activated adapter copy rejected");
+                imported->alora_invocation_tokens.clear();
+                const ggml_fp16_t invalid_half = ggml_fp32_to_fp16(std::numeric_limits<float>::infinity());
+                auto * source_b = imported->ab_map.at(target).b;
+                ggml_backend_tensor_set(source_b, &invalid_half, ggml_nbytes(source_b)-sizeof(invalid_half), sizeof(invalid_half));
+                check(!llama_adapter_lora_init_training_from_adapter(imported) && model->loras.size() == active,
+                    "late nonfinite F16 value releases incomplete copy");
             }
             llama_adapter_lora_free(imported);
+            auto * f32_copy = llama_adapter_lora_init_training_from_adapter(initialized);
+            check(f32_copy && memcmp(f32_copy->ab_map.at(target).b->data, pair.b->data, ggml_nbytes(pair.b)) == 0,
+                "F32 copy preserves values without F16 rounding");
+            llama_adapter_lora_free(f32_copy);
             ((float *) pair.b->data)[0] = std::numeric_limits<float>::infinity();
             check(llama_adapter_lora_export_buffer(initialized, bytes.data(), size) == 0, "nonfinite export rejected");
+            const auto active = model->loras.size();
+            check(!llama_adapter_lora_init_training_from_adapter(initialized) && model->loras.size() == active,
+                "nonfinite F32 copy rejected without registration leak");
             llama_adapter_lora_free(initialized);
         }
         const char * duplicate[] = {target, target};
+        check(!llama_adapter_lora_init_training_from_adapter(nullptr), "null adapter copy rejected");
         check(!llama_adapter_lora_init_training(model, duplicate, 2, 2, 4.0f, 1), "duplicate targets rejected");
         const char * unknown = "missing.weight";
         check(!llama_adapter_lora_init_training(model, &unknown, 1, 2, 4.0f, 1), "unknown target rejected");

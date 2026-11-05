@@ -812,6 +812,14 @@ extern "C" {
                           float   alpha,
                        uint64_t   seed);
 
+    // Copy a loaded F16/F32 adapter into independent CPU F32 parameters with the same values and metadata.
+    // Supports positive alpha, uniform rank and the same 2D targets as init_training; aLoRA is rejected.
+    // No optimizer state is copied. F16 values are expanded exactly, not restored from pre-export weights.
+    // The source is read-only and needed only during this call; its model must outlive the returned adapter.
+    // Caller serializes source/model access and budgets both adapters plus bounded conversion scratch.
+    LLAMA_API struct llama_adapter_lora * llama_adapter_lora_init_training_from_adapter(
+            const struct llama_adapter_lora * source);
+
     // Export an adapter as F16 GGUF into caller-owned storage. Returns the required size,
     // or zero on error. A null or undersized buffer is not written. Does not include optimizer state.
     // All contexts using this adapter must be idle while parameters are read or changed.

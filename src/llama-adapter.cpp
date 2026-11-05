@@ -12,6 +12,7 @@
 #include <cstring>
 #include <sstream>
 #include <stdexcept>
+#include <utility>
 
 // vec
 
@@ -580,6 +581,71 @@ llama_adapter_lora * llama_adapter_lora_init_training(llama_model * model, const
         adapter->bufs.emplace_back(std::move(buffer));
         model->loras.insert(adapter.get());
         return adapter.release();
+    } catch (const std::exception & error) {
+        LLAMA_LOG_ERROR("%s: %s\n", __func__, error.what());
+        return nullptr;
+    }
+}
+
+llama_adapter_lora * llama_adapter_lora_init_training_from_adapter(const llama_adapter_lora * source) {
+    try {
+        if (!source || !source->model || source->ab_map.empty() || !source->alora_invocation_tokens.empty() ||
+                !std::isfinite(source->alpha) || source->alpha <= 0) {
+            throw std::runtime_error("copy requires an initialized LoRA adapter with positive alpha");
+        }
+        std::vector<const char *> targets;
+        uint32_t rank = 0;
+        for (const auto & entry : source->ab_map) {
+            const auto * a = entry.second.a;
+            const auto * b = entry.second.b;
+            const auto * weight = source->model->get_tensor(entry.first.c_str());
+            if (!a || !b || !weight || !ggml_is_matrix(a) || !ggml_is_matrix(b) ||
+                    a->ne[0] != weight->ne[0] || b->ne[1] != weight->ne[1] || a->ne[1] != b->ne[0] ||
+                    a->ne[1] <= 0 || a->ne[1] > UINT32_MAX || (rank && a->ne[1] != rank)) {
+                throw std::runtime_error("copy requires complete 2D projections with uniform rank");
+            }
+            rank = static_cast<uint32_t>(a->ne[1]);
+            for (const auto * tensor : {a, b}) {
+                if ((tensor->type != GGML_TYPE_F16 && tensor->type != GGML_TYPE_F32) ||
+                        !ggml_is_contiguous(tensor) || !tensor->data) {
+                    throw std::runtime_error("copy requires contiguous initialized F16 or F32 parameters");
+                }
+            }
+            targets.push_back(entry.first.c_str());
+        }
+        std::unique_ptr<llama_adapter_lora, decltype(&llama_adapter_lora_free)> copy(
+            llama_adapter_lora_init_training(source->model, targets.data(), targets.size(), rank, source->alpha, 0),
+            llama_adapter_lora_free);
+        if (!copy) throw std::runtime_error("cannot allocate CPU adapter copy");
+        float values[4096];
+        ggml_fp16_t encoded[4096];
+        for (const auto & entry : source->ab_map) {
+            auto & destination = copy->ab_map.at(entry.first);
+            for (const auto & pair : {std::make_pair(entry.second.a, destination.a), std::make_pair(entry.second.b, destination.b)}) {
+                const auto * from = pair.first;
+                auto * to = static_cast<float *>(pair.second->data);
+                for (int64_t first = 0; first < ggml_nelements(from); first += 4096) {
+                    const size_t n = std::min<int64_t>(4096, ggml_nelements(from) - first);
+                    if (from->type == GGML_TYPE_F16) {
+                        ggml_backend_tensor_get(from, encoded, first*sizeof(ggml_fp16_t), n*sizeof(ggml_fp16_t));
+                        ggml_fp16_to_fp32_row(encoded, values, n);
+                    } else {
+                        ggml_backend_tensor_get(from, values, first*sizeof(float), n*sizeof(float));
+                    }
+                    for (size_t i = 0; i < n; ++i) {
+                        if (!std::isfinite(values[i])) throw std::runtime_error("copy rejects nonfinite adapter values");
+                    }
+                    memcpy(to + first, values, n*sizeof(float));
+                }
+            }
+        }
+        copy->gguf_kv = source->gguf_kv;
+        if (source->export_metadata) {
+            copy->export_metadata.reset(gguf_init_empty());
+            if (!copy->export_metadata) throw std::runtime_error("cannot copy adapter metadata");
+            gguf_set_kv(copy->export_metadata.get(), source->export_metadata.get());
+        }
+        return copy.release();
     } catch (const std::exception & error) {
         LLAMA_LOG_ERROR("%s: %s\n", __func__, error.what());
         return nullptr;
