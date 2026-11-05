@@ -251,9 +251,6 @@ static llama_adapter_training * training_init_graph(llama_model * model, llama_a
         t->workspace = checked_add(checked_add(metadata, allocator_metadata), tensor_bytes);
         t->workspace = checked_add(t->workspace, t->plan.work_size);
         t->workspace = checked_add(t->workspace, params.n_tokens*(sizeof(llama_token) + sizeof(llama_pos)));
-        const size_t block = (size_t) ceil(sqrt((double) params.n_tokens));
-        const size_t slots = (params.n_tokens + block - 1)/block + block + 3;
-        t->workspace = checked_add(t->workspace, slots*model->hparams.ssm_d_state*model->hparams.ssm_d_state*sizeof(float));
         if (t->workspace > params.workspace_budget_bytes) throw training_failure(LLAMA_ADAPTER_TRAINING_FAILURE_RESOURCE_EXHAUSTED,
             "training graph workspace exceeds budget: requires " + std::to_string(t->workspace) +
             " bytes, available " + std::to_string(params.workspace_budget_bytes));

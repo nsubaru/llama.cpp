@@ -7222,6 +7222,16 @@ static void ggml_gdn_recompute_step(struct ggml_tensor * const * args, float * s
     }
 }
 
+static int64_t ggml_gdn_grad_scratch_elements(int64_t width, int64_t tokens) {
+    GGML_ASSERT(width > 0 && tokens > 0 && width <= INT64_MAX / width);
+    const int64_t block = (int64_t) ceil(sqrt((double) tokens));
+    const int64_t slots = 1 + (tokens - 1) / block + block + 3;
+    const int64_t state_size = width * width;
+    GGML_ASSERT(state_size <= INT64_MAX / slots);
+    GGML_ASSERT((uint64_t) (state_size * slots) <= SIZE_MAX / sizeof(float));
+    return state_size * slots;
+}
+
 // Serial CPU reference, including grouped Q/K heads. Store square-root-spaced states, then recompute each block.
 static void ggml_gdn_grad_compute(struct ggml_tensor * dst, int ith, int nth, void * userdata) {
     if (ith != 0) return;
@@ -7232,10 +7242,9 @@ static void ggml_gdn_grad_compute(struct ggml_tensor * dst, int ith, int nth, vo
     const size_t state_size = (size_t) width * width;
     const int64_t block = (int64_t) ceil(sqrt((double) tokens));
     const int64_t blocks = (tokens + block - 1) / block;
-    const size_t slots = (size_t) (blocks + 1 + block + 1 + 1);
-    GGML_ASSERT(state_size <= SIZE_MAX / sizeof(float) / slots);
-    float * scratch = malloc(slots * state_size * sizeof(float));
-    GGML_ASSERT(scratch);
+    GGML_ASSERT(a[7]->type == GGML_TYPE_F32 && ggml_is_contiguous(a[7]));
+    GGML_ASSERT(ggml_nelements(a[7]) == ggml_gdn_grad_scratch_elements(width, tokens));
+    float * scratch = (float *) a[7]->data;
     float * boundaries = scratch;
     float * window = boundaries + (blocks + 1) * state_size;
     float * ds = window + (block + 1) * state_size;
@@ -7311,7 +7320,6 @@ static void ggml_gdn_grad_compute(struct ggml_tensor * dst, int ith, int nth, vo
         for (int64_t j = 0; j < width; ++j) for (int64_t i = 0; i < width; ++i)
             derivatives[5][ggml_gdn_index(a[5], i, j, head, seq)] += ds[j*width+i];
     }
-    free(scratch);
 }
 
 static void ggml_compute_backward(
@@ -7490,7 +7498,7 @@ static void ggml_compute_backward(
             }
         } break;
         case GGML_OP_GATED_DELTA_NET: {
-            struct ggml_tensor * args[7];
+            struct ggml_tensor * args[8];
             int64_t total = 0;
             for (int input = 0; input < 6; ++input) {
                 args[input] = tensor->src[input];
@@ -7500,8 +7508,12 @@ static void ggml_compute_backward(
             }
             GGML_ASSERT(args[2]->ne[2] > 0);
             args[6] = ggml_cont(ctx, grad);
+            // Plan scratch with the graph so allocation fails before worker execution.
+            args[7] = ggml_new_tensor_1d(ctx, GGML_TYPE_F32,
+                    ggml_gdn_grad_scratch_elements(args[2]->ne[0], args[2]->ne[2]));
+            ggml_set_name(args[7], "gdn.backward_scratch");
             const int64_t snapshots = ggml_get_op_params_i32(tensor, 0);
-            struct ggml_tensor * all = ggml_custom_4d(ctx, GGML_TYPE_F32, total, 1, 1, 1, args, 7,
+            struct ggml_tensor * all = ggml_custom_4d(ctx, GGML_TYPE_F32, total, 1, 1, 1, args, 8,
                     ggml_gdn_grad_compute, 1, (void *) (intptr_t) snapshots);
             size_t offset = 0;
             for (int input = 0; input < 6; ++input) {
