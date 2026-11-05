@@ -7211,10 +7211,12 @@ static void ggml_gdn_recompute_step(struct ggml_tensor * const * args, float * s
     const int64_t kh = head % k->ne[1];
     const int64_t ks = seq / (v->ne[3] / k->ne[3]);
     const float beta = ggml_gdn_value(args[4], 0, head, token, seq);
+    const float scalar_decay = g->ne[0] == 1 ? expf(ggml_gdn_value(g, 0, head, token, seq)) : 0.0f;
     for (int64_t j = 0; j < width; ++j) {
         float prediction = 0.0f;
         for (int64_t i = 0; i < width; ++i) {
-            state[j*width+i] *= expf(ggml_gdn_value(g, g->ne[0] == 1 ? 0 : i, head, token, seq));
+            const float decay = g->ne[0] == 1 ? scalar_decay : expf(ggml_gdn_value(g, i, head, token, seq));
+            state[j*width+i] *= decay;
             prediction += state[j*width+i] * ggml_gdn_value(k, i, kh, token, ks);
         }
         const float delta = beta * (ggml_gdn_value(v, j, head, token, seq) - prediction);
@@ -7281,6 +7283,7 @@ static void ggml_gdn_grad_compute(struct ggml_tensor * dst, int ith, int nth, vo
                 const float * previous = window + local*state_size;
                 const float * current = previous + state_size;
                 const float beta = ggml_gdn_value(a[4], 0, head, t, seq);
+                const float scalar_decay = a[3]->ne[0] == 1 ? expf(ggml_gdn_value(a[3], 0, head, t, seq)) : 0.0f;
                 const int64_t slot = tokens - 1 - t;
                 const float * state_grad = slot < snapshots ? grad + attention_size + (slot*seqs*heads + seq*heads+head)*state_size : NULL;
                 float dbeta = 0.0f;
@@ -7292,7 +7295,7 @@ static void ggml_gdn_grad_compute(struct ggml_tensor * dst, int ith, int nth, vo
                         const size_t s = j*width+i;
                         const float ki = ggml_gdn_value(a[1], i, kh, t, ks);
                         const float qi = ggml_gdn_value(a[0], i, qh, t, qs);
-                        const float decay = expf(ggml_gdn_value(a[3], a[3]->ne[0] == 1 ? 0 : i, head, t, seq));
+                        const float decay = a[3]->ne[0] == 1 ? scalar_decay : expf(ggml_gdn_value(a[3], i, head, t, seq));
                         prediction += previous[s] * decay * ki;
                         ds[s] += dy*qi + (state_grad ? state_grad[s] : 0.0f);
                         ddelta += ds[s]*ki;
@@ -7306,7 +7309,7 @@ static void ggml_gdn_grad_compute(struct ggml_tensor * dst, int ith, int nth, vo
                         const size_t s = j*width+i;
                         const int64_t gi = a[3]->ne[0] == 1 ? 0 : i;
                         const float ki = ggml_gdn_value(a[1], i, kh, t, ks);
-                        const float decay = expf(ggml_gdn_value(a[3], gi, head, t, seq));
+                        const float decay = a[3]->ne[0] == 1 ? scalar_decay : expf(ggml_gdn_value(a[3], gi, head, t, seq));
                         const float decayed = previous[s]*decay;
                         const float dm = ds[s] - ddelta*beta*ki;
                         derivatives[1][ggml_gdn_index(a[1], i, kh, t, ks)] += ds[s]*delta - ddelta*beta*decayed;
