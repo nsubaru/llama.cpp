@@ -144,7 +144,9 @@ llama_model_qwen3next::graph::graph(const llama_model & model, const llm_graph_p
     const bool segmented = training && params.training_layer >= 0;
     const int first_layer = segmented ? params.training_layer : 0;
     const int last_layer = segmented ? std::min(first_layer + 1, (int) n_layer) : (int) n_layer;
-    if (segmented && first_layer > 0) {
+    const bool attention_only = segmented && params.training_layer_part == 1;
+    const bool ffn_only = segmented && params.training_layer_part == 2;
+    if (segmented && (first_layer > 0 || ffn_only)) {
         inpL = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_tokens);
         ggml_set_param(inpL);
         ggml_set_name(inpL, "training.layer_input");
@@ -163,30 +165,38 @@ llama_model_qwen3next::graph::graph(const llama_model & model, const llm_graph_p
     for (int il = first_layer; il < last_layer; ++il) {
         res->t_layer_inp[il] = inpL;
 
-        ggml_tensor * inpSA = inpL;
+        cur = inpL;
+        if (!ffn_only) {
+            ggml_tensor * inpSA = inpL;
 
-        cur = build_norm(inpL, model.layers[il].attn_norm, nullptr, LLM_NORM_RMS, il);
-        cb(cur, "attn_norm", il);
+            cur = build_norm(inpL, model.layers[il].attn_norm, nullptr, LLM_NORM_RMS, il);
+            cb(cur, "attn_norm", il);
 
-        ggml_build_forward_expand(gf, cur);
+            ggml_build_forward_expand(gf, cur);
 
-        // Determine layer type and build appropriate attention mechanism
-        if (hparams.is_recr(il)) {
-            // Linear attention layer (gated delta net)
-            cur = build_layer_attn_linear(inp ? inp->get_recr() : nullptr, cur, il);
-        } else {
-            // Full attention layer
-            cur = build_layer_attn(inp ? inp->get_attn() : nullptr, cur, inp_pos, il);
+            // Determine layer type and build appropriate attention mechanism
+            if (hparams.is_recr(il)) {
+                // Linear attention layer (gated delta net)
+                cur = build_layer_attn_linear(inp ? inp->get_recr() : nullptr, cur, il);
+            } else {
+                // Full attention layer
+                cur = build_layer_attn(inp ? inp->get_attn() : nullptr, cur, inp_pos, il);
+            }
+
+            if (il == n_layer - 1 && crop_before_nextn(inp_out_ids)) {
+                cur   = ggml_get_rows(ctx0, cur, inp_out_ids);
+                inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
+            }
+
+            // Residual connection
+            cur = ggml_add(ctx0, cur, inpSA);
+            cb(cur, "attn_residual", il);
         }
 
-        if (il == n_layer - 1 && crop_before_nextn(inp_out_ids)) {
-            cur   = ggml_get_rows(ctx0, cur, inp_out_ids);
-            inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
+        if (attention_only) {
+            inpL = cur;
+            continue;
         }
-
-        // Residual connection
-        cur = ggml_add(ctx0, cur, inpSA);
-        cb(cur, "attn_residual", il);
 
         // Save the tensor before post-attention norm for residual connection
         ggml_tensor * ffn_residual = cur;

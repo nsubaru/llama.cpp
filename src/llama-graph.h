@@ -820,11 +820,13 @@ struct llm_graph_params {
 
     // -1 builds the complete reference; 0..n_layer build one training layer or the output head.
     int32_t training_layer = -1;
+    // Isolated decoder stages: 0 = complete layer, 1 = attention with residual, 2 = token-local FFN with residual.
+    int32_t training_layer_part = 0;
 
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
     bool allow_reuse(const llm_graph_params & other) const {
-        if (training_layer != other.training_layer) {
+        if (training_layer != other.training_layer || training_layer_part != other.training_layer_part) {
             return false;
         }
         // first check the ubatch

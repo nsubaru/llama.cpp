@@ -2283,18 +2283,19 @@ static std::pair<int, int> test_qwen_training() {
         ++total; pass += value;
         fprintf(stdout, "Qwen training %s: %s\n", label, value ? "OK" : "FAIL");
     };
-    for (int variant : {0, 1, 2}) {
+    for (int variant : {0, 1, 2, 3}) {
         const bool mixed = variant == 1;
         const int embd = mixed ? 256 : 32;
+        const int ffn = variant == 3 ? 4096 : embd;
         const uint32_t vocab = variant == 2 ? 16384 : 8;
         auto * ctx = ggml_init({1024*1024, nullptr, true});
         auto * meta = gguf_init_empty();
         gguf_set_val_str(meta, "general.architecture", "qwen3next");
         gguf_set_val_str(meta, "tokenizer.ggml.model", "none");
         for (auto setting : {std::pair<const char *, uint32_t>{"vocab_size", vocab}, {"context_length", 64},
-                {"embedding_length", (uint32_t) embd}, {"block_count", 3}, {"feed_forward_length", (uint32_t) embd},
-                {"expert_count", 4}, {"expert_used_count", 2}, {"expert_feed_forward_length", (uint32_t) embd},
-                {"expert_shared_feed_forward_length", (uint32_t) embd}, {"attention.head_count", 2}, {"attention.head_count_kv", 1},
+                {"embedding_length", (uint32_t) embd}, {"block_count", 3}, {"feed_forward_length", (uint32_t) ffn},
+                {"expert_count", 4}, {"expert_used_count", 2}, {"expert_feed_forward_length", (uint32_t) ffn},
+                {"expert_shared_feed_forward_length", (uint32_t) ffn}, {"attention.head_count", 2}, {"attention.head_count_kv", 1},
                 {"attention.key_length", 16}, {"attention.value_length", 16}, {"rope.dimension_count", 16},
                 {"ssm.conv_kernel", 4}, {"ssm.inner_size", 16}, {"ssm.state_size", 8}, {"ssm.time_step_rank", 2}, {"ssm.group_count", 1}}) {
             gguf_set_val_u32(meta, (std::string("qwen3next.") + setting.first).c_str(), setting.second);
@@ -2344,10 +2345,14 @@ static std::pair<int, int> test_qwen_training() {
                 targets.emplace_back(prefix + "attn_output.weight");
             }
             tensor(prefix + "ffn_gate_inp.weight", embd, 4);
-            for (const char * name : {"ffn_up_exps.weight", "ffn_gate_exps.weight", "ffn_down_exps.weight"}) tensor(prefix + name, embd, embd, 4);
+            for (const char * name : {"ffn_up_exps.weight", "ffn_gate_exps.weight", "ffn_down_exps.weight"}) {
+                const bool down = std::string(name) == "ffn_down_exps.weight";
+                tensor(prefix + name, down ? ffn : embd, down ? embd : ffn, 4);
+            }
             tensor(prefix + "ffn_gate_inp_shexp.weight", embd);
             for (const char * name : {"ffn_up_shexp.weight", "ffn_gate_shexp.weight", "ffn_down_shexp.weight"}) {
-                tensor(prefix + name, embd, embd);
+                const bool down = std::string(name) == "ffn_down_shexp.weight";
+                tensor(prefix + name, down ? ffn : embd, down ? embd : ffn);
                 targets.emplace_back(prefix + name);
             }
         }
@@ -2698,6 +2703,101 @@ static std::pair<int, int> test_qwen_training() {
                 "resource preflight shrinks head tiles without shortening the sequence or changing gradients");
             llama_adapter_training_free(retried);
         }
+        auto ffn_config = config;
+        ffn_config.reuse_graph_buffers = true;
+        ffn_config.ffn_tile_tokens = 2;
+        auto * ffn_two = llama_adapter_training_init_checkpointed(model, adapter, ffn_config, &disk, error, sizeof(error));
+        if (!ffn_two) fprintf(stderr, "FFN initialization: %s\n", error);
+        check(equivalent(ffn_two) && store.files.empty(), "token-local FFN tiles preserve full-sequence loss and every gradient");
+        ffn_config.ffn_tile_tokens = 3;
+        auto * ffn_three = llama_adapter_training_init_checkpointed(model, adapter, ffn_config, nullptr, error, sizeof(error));
+        check(equivalent(ffn_three), "uneven final FFN tile preserves parameter and input derivatives");
+        ffn_config.ffn_tile_tokens = 1;
+        auto * ffn_one = llama_adapter_training_init_checkpointed(model, adapter, ffn_config, &disk, error, sizeof(error));
+        check(equivalent(ffn_one) && llama_adapter_training_ffn_tile_tokens(ffn_one) == 1 &&
+            llama_adapter_training_ffn_tile_tokens(training) == 0 && llama_adapter_training_ffn_tile_tokens(nullptr) == 0,
+            "single-token FFN stages keep full attention and recurrent context");
+        fprintf(stdout, "Qwen %s FFN workspace: whole-layer=%zu tile1=%zu tile2=%zu bytes\n", mixed ? "mixed" : "F32",
+            llama_adapter_training_workspace_size(reused_layers), llama_adapter_training_workspace_size(ffn_one),
+            llama_adapter_training_workspace_size(ffn_two));
+        if (variant == 3) check(ffn_one && ffn_two && llama_adapter_training_workspace_size(ffn_one) < llama_adapter_training_workspace_size(ffn_two),
+            "wide routed/shared FFN fixture requires actual token-tiling workspace reduction");
+        if (ffn_one && ffn_two && llama_adapter_training_workspace_size(ffn_one) < llama_adapter_training_workspace_size(ffn_two)) {
+            ffn_config.ffn_tile_tokens = 2;
+            ffn_config.workspace_budget_bytes = llama_adapter_training_workspace_size(ffn_one);
+            auto * constrained_ffn = llama_adapter_training_init_checkpointed_ex(model, adapter, ffn_config, &disk, &failure, error, sizeof(error));
+            check(equivalent(constrained_ffn) && llama_adapter_training_ffn_tile_tokens(constrained_ffn) == 1,
+                "FFN preflight shrinks token-local tiles while preserving every complete-sequence gradient");
+            llama_adapter_training_free(constrained_ffn);
+            ffn_config.workspace_budget_bytes = config.workspace_budget_bytes;
+        }
+        ffn_config.ffn_tile_tokens = 2;
+        for (uint32_t fail_at : {3u, uint32_t(llama_model_n_layer(model))*3+4}) {
+            auto * retried = llama_adapter_training_init_checkpointed(model, adapter, ffn_config, &disk, error, sizeof(error));
+            {
+                cpu_buffer_failure fault(fail_at);
+                check(equivalent(retried) && fault.failures == 1 && store.files.empty() &&
+                    llama_adapter_training_ffn_tile_tokens(retried) == 1,
+                    "later FFN allocation failure resets partial forward or backward tiles without double counting");
+            }
+            llama_adapter_training_free(retried);
+        }
+        {
+            cpu_buffer_failure fault(1);
+            check(ffn_two && !llama_adapter_training_compute(ffn_two, tokens, labels, &loss, nullptr, nullptr) &&
+                fault.failures == 1 && llama_adapter_training_ffn_tile_tokens(ffn_two) == 2 &&
+                llama_adapter_training_failure_code(ffn_two) == LLAMA_ADAPTER_TRAINING_FAILURE_RESOURCE_EXHAUSTED && store.files.empty(),
+                "attention allocation refusal never shortens its complete sequence");
+        }
+        {
+            cpu_buffer_failure fault(2);
+            check(ffn_one && !llama_adapter_training_compute(ffn_one, tokens, labels, &loss, nullptr, nullptr) &&
+                fault.failures == 1 && llama_adapter_training_failure_code(ffn_one) == LLAMA_ADAPTER_TRAINING_FAILURE_RESOURCE_EXHAUSTED &&
+                llama_adapter_training_gradient(ffn_one, first->name, nullptr, 0) == 0 && store.files.empty(),
+                "minimum FFN tile exhaustion invalidates all gradients without retrying forever");
+        }
+        {
+            cpu_buffer_failure fault(UINT32_MAX);
+            check(ffn_two && !llama_adapter_training_compute(ffn_two, tokens, labels, &loss, [](void * data) {
+                return ((cpu_buffer_failure *) data)->calls.load() >= 3;
+            }, &fault) && llama_adapter_training_failure_code(ffn_two) == LLAMA_ADAPTER_TRAINING_FAILURE_CANCELLED &&
+                llama_adapter_training_ffn_tile_tokens(ffn_two) == 2 && store.files.empty() &&
+                llama_adapter_training_gradient(ffn_two, first->name, nullptr, 0) == 0,
+                "cancellation after partial FFN work invalidates derivatives and is not a tile retry");
+        }
+        ffn_config.ffn_tile_tokens = config.n_tokens+1;
+        auto * invalid_ffn = llama_adapter_training_init_checkpointed_ex(model, adapter, ffn_config, &disk, &failure, error, sizeof(error));
+        check(!invalid_ffn && failure == LLAMA_ADAPTER_TRAINING_FAILURE_INVALID, "reject FFN tile larger than complete input");
+        llama_adapter_training_free(invalid_ffn);
+        // Identical tiled execution must reproduce an interrupted optimizer update,
+        // including pending accumulation; only the independent clone is changed.
+        if (ffn_two && equivalent(ffn_two)) {
+            const char * tile_binding = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+            auto settings = llama_adapter_optimizer_default_params();
+            auto * optimizer = llama_adapter_optimizer_init(adapter, settings, tile_binding, error, sizeof(error));
+            auto * clone = llama_adapter_lora_init_training(model, names.data(), names.size(), 2, 4.0f, 17);
+            auto * resumed = llama_adapter_optimizer_init(clone, settings, tile_binding, error, sizeof(error));
+            auto checkpoint = [](llama_adapter_optimizer * opt) {
+                std::vector<uint8_t> bytes(llama_adapter_optimizer_save(opt, nullptr, 0));
+                if (bytes.empty() || llama_adapter_optimizer_save(opt, bytes.data(), bytes.size()) != bytes.size()) bytes.clear();
+                return bytes;
+            };
+            const auto initial = checkpoint(optimizer);
+            bool ok = optimizer && resumed && !initial.empty() && llama_adapter_optimizer_accumulate(optimizer, ffn_two);
+            ok &= !llama_adapter_optimizer_accumulate(optimizer, ffn_two) && llama_adapter_optimizer_pending_tokens(optimizer) == 3;
+            const auto pending = checkpoint(optimizer);
+            ok &= !pending.empty() && llama_adapter_optimizer_load(resumed, pending.data(), pending.size());
+            ok &= llama_adapter_optimizer_step(optimizer, 0.0001f) && llama_adapter_optimizer_step(resumed, 0.0001f);
+            ok &= checkpoint(optimizer) == checkpoint(resumed);
+            check(ok, "tiled FFN gradients accumulate once and resumed optimizer update reproduces uninterrupted bytes");
+            check(!initial.empty() && llama_adapter_optimizer_load(optimizer, initial.data(), initial.size()),
+                "restore independent reference parameters after tiled optimizer verification");
+            llama_adapter_optimizer_free(optimizer);
+            llama_adapter_optimizer_free(resumed);
+            llama_adapter_lora_free(clone);
+            check(llama_adapter_training_compute(training, tokens, labels, &loss, nullptr, nullptr),
+                "refresh full-reference derivatives after restored adapter revision");
+        }
         const llama_token objectives[][4] = {
             {1, -1, -1, -1}, {-1, -1, -1, 0}, {-1, 2, -1, -1},
             {1, -1, 3, -1}, {1, 2, 3, 0}, {-1, -1, -1, 0}
@@ -2705,7 +2805,7 @@ static std::pair<int, int> test_qwen_training() {
         for (const auto & objective : objectives) {
             float dense_loss = NAN;
             check(llama_adapter_training_compute(training, tokens, objective, &dense_loss, nullptr, nullptr), "dense changing-mask objective");
-            for (auto * candidate : {recomputed, spilled, tiled_one, tiled_two, reused_full, reused_layers, reused_tiled}) {
+            for (auto * candidate : {recomputed, spilled, tiled_one, tiled_two, reused_full, reused_layers, reused_tiled, ffn_one, ffn_two, ffn_three}) {
                 float compact_loss = NAN;
                 bool same = candidate && llama_adapter_training_compute(candidate, tokens, objective, &compact_loss, nullptr, nullptr);
                 same &= fabsf(compact_loss-dense_loss) < 2e-6f;
@@ -2734,10 +2834,13 @@ static std::pair<int, int> test_qwen_training() {
         llama_adapter_training_free(reused_full);
         llama_adapter_training_free(reused_layers);
         llama_adapter_training_free(reused_tiled);
+        llama_adapter_training_free(ffn_one);
+        llama_adapter_training_free(ffn_two);
+        llama_adapter_training_free(ffn_three);
         llama_adapter_training_free(spilled);
         llama_adapter_training_free(recomputed);
-        if (variant == 2) {
-            check(base == original, "large-vocabulary tiled training preserves the mapped base");
+        if (variant >= 2) {
+            check(base == original, "large-vocabulary or wide-FFN tiled training preserves the mapped base");
             llama_adapter_training_free(training);
             llama_adapter_lora_free(adapter);
             llama_model_free(model);

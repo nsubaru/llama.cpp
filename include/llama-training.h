@@ -29,6 +29,7 @@ extern "C" {
         struct ggml_threadpool * threadpool; // Optional borrowed pool, including for checkpointed stages; must outlive training.
         uint32_t output_tile_tokens;   // Checkpointed head: maximum supervised positions per tile; zero starts with the complete sequence.
         bool reuse_graph_buffers;      // Reuse dead graph temporaries; false retains the independently allocated reference layout.
+        uint32_t ffn_tile_tokens;      // Checkpointed decoder: split attention from token-local FFN work; zero retains complete-layer stages.
     };
 
     // Create a full reference forward/backward graph, retaining all intermediate activations.
@@ -57,7 +58,9 @@ extern "C" {
     // A null store retains only layer boundaries in RAM and charges them to the workspace budget.
     // An external store permits disk-backed boundaries; its memory and disk budgets are outside this API's workspace count.
     // Preflight checks every layer/head workspace. Head tiles shrink on resource exhaustion, down to one supervised position.
-    // All labels contribute to the same mean loss; decoder layers still process the complete sequence.
+    // All labels contribute to the same mean loss; attention and recurrent layers retain the complete sequence.
+    // A nonzero ffn_tile_tokens bounds token-local FFN work, with complete-sequence attention recomputation.
+    // FFN tiles shrink on resource exhaustion without changing upstream derivatives or optimizer accumulation.
     // Model/adapter/callback lifetimes and exclusive access remain caller-owned.
     LLAMA_API struct llama_adapter_training * llama_adapter_training_init_checkpointed(
             struct llama_model * model, struct llama_adapter_lora * adapter,
@@ -79,6 +82,9 @@ extern "C" {
     // Effective maximum supervised positions per checkpointed output-head tile; zero for the full reference or NULL.
     // May decrease after a recoverable head allocation failure; no tokens or labels are omitted.
     LLAMA_API uint32_t llama_adapter_training_output_tile_tokens(const struct llama_adapter_training * training);
+
+    // Effective token-local FFN tile bound, possibly reduced after resource exhaustion; zero for unsplit stages or NULL.
+    LLAMA_API uint32_t llama_adapter_training_ffn_tile_tokens(const struct llama_adapter_training * training);
 
     // Maximum layer-boundary payload bytes, in RAM or the external store; zero for the full reference.
     // External store metadata, alignment and atomic-write space must be reserved separately by the caller.
