@@ -2664,8 +2664,38 @@ static std::pair<int, int> test_qwen_training() {
                     "activation delegation selects actual recurrent backward nodes");
                 check(layer_bytes > 0 && layer_bytes <= device_bytes && device_bytes <= delegated.activation_workspace_budget_bytes,
                     "activation device allocation is separately bounded across recomputed stages");
-                check(equivalent(offloaded) && equivalent(offloaded_layers), "activation-only compute preserves every adapter gradient");
-                check(equivalent(offloaded) && equivalent(offloaded_layers), "activation-only repeat refreshes all transferred inputs");
+                auto device_equivalent = [&](llama_adapter_training * candidate) {
+                    bool ok = equivalent(candidate);
+                    double reference_energy = 0, difference_energy = 0, max_relative = 0;
+                    size_t parameters = 0, mismatches = 0;
+                    for (const auto & entry : adapter->ab_map) for (auto * p : {entry.second.a, entry.second.b}) {
+                        std::vector<float> expected(ggml_nelements(p)), actual(expected.size());
+                        ok &= llama_adapter_training_gradient(training, p->name, expected.data(), expected.size()) == expected.size();
+                        ok &= llama_adapter_training_gradient(candidate, p->name, actual.data(), actual.size()) == actual.size();
+                        double energy = 0, difference = 0;
+                        for (size_t i = 0; i < expected.size(); ++i) {
+                            ok &= std::isfinite(expected[i]) && std::isfinite(actual[i]);
+                            const double delta = (double) actual[i] - expected[i];
+                            energy += (double) expected[i]*expected[i];
+                            difference += delta*delta;
+                        }
+                        const double relative = sqrt(difference)/std::max(sqrt(energy), 1e-20);
+                        if (sqrt(difference) > 5e-4*sqrt(energy) + 1e-10) {
+                            ++mismatches;
+                            fprintf(stderr, "Activation gradient mismatch %s relative=%.12g\n", p->name, relative);
+                        }
+                        max_relative = std::max(max_relative, relative);
+                        reference_energy += energy;
+                        difference_energy += difference;
+                        parameters += expected.size();
+                    }
+                    const double relative = sqrt(difference_energy)/std::max(sqrt(reference_energy), 1e-20);
+                    fprintf(stdout, "Activation gradient agreement variant=%d reuse=%d parameters=%zu mismatches=%zu max_relative=%.12g global_relative=%.12g\n",
+                            variant, (int) reuse, parameters, mismatches, max_relative, relative);
+                    return ok && parameters > 0 && reference_energy > 0 && mismatches == 0 && relative <= 5e-5;
+                };
+                check(device_equivalent(offloaded) && device_equivalent(offloaded_layers), "activation-only compute preserves every adapter gradient");
+                check(device_equivalent(offloaded) && device_equivalent(offloaded_layers), "activation-only repeat refreshes all transferred inputs");
                 float eval_loss = NAN;
                 check(offloaded && llama_adapter_training_evaluate(offloaded, tokens, labels, &eval_loss, nullptr, nullptr) &&
                     fabsf(eval_loss-first_loss) < 2e-6f && llama_adapter_training_gradient(offloaded, first->name, nullptr, 0) == 0,
@@ -2677,7 +2707,62 @@ static std::pair<int, int> test_qwen_training() {
                     llama_adapter_training_failure_code(offloaded) == LLAMA_ADAPTER_TRAINING_FAILURE_CANCELLED &&
                     llama_adapter_training_gradient(offloaded, first->name, nullptr, 0) == 0,
                     "activation cancellation exposes no partial gradients");
-                check(equivalent(offloaded) && original == base, "activation cancellation recovery keeps mapped base immutable");
+                check(device_equivalent(offloaded) && original == base, "activation cancellation recovery keeps mapped base immutable");
+                const char * device_binding = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+                auto settings = llama_adapter_optimizer_default_params();
+                auto * optimizer = llama_adapter_optimizer_init(adapter, settings, device_binding, error, sizeof(error));
+                auto * clone = llama_adapter_lora_init_training(model, names.data(), names.size(), 2, 4.0f, 17);
+                auto * resumed = clone ? llama_adapter_optimizer_init(clone, settings, device_binding, error, sizeof(error)) : nullptr;
+                auto * resumed_training = clone ? llama_adapter_training_init_checkpointed(model, clone, delegated, nullptr, error, sizeof(error)) : nullptr;
+                auto snapshot = [](llama_adapter_optimizer * selected_optimizer) {
+                    std::vector<uint8_t> bytes(llama_adapter_optimizer_save(selected_optimizer, nullptr, 0));
+                    if (bytes.empty() || llama_adapter_optimizer_save(selected_optimizer, bytes.data(), bytes.size()) != bytes.size()) bytes.clear();
+                    return bytes;
+                };
+                const auto initial = snapshot(optimizer);
+                bool resumed_ok = optimizer && resumed && resumed_training && offloaded_layers && !initial.empty();
+                if (resumed_ok) {
+                    float candidate_loss = NAN, resumed_loss = NAN;
+                    resumed_ok &= llama_adapter_training_compute(offloaded_layers, tokens, labels, &candidate_loss, nullptr, nullptr);
+                    resumed_ok &= llama_adapter_optimizer_accumulate(optimizer, offloaded_layers);
+                    const auto pending = snapshot(optimizer);
+                    resumed_ok &= !pending.empty() && llama_adapter_optimizer_pending_tokens(optimizer) == 3 &&
+                            llama_adapter_optimizer_load(resumed, pending.data(), pending.size());
+                    const llama_token next_tokens[] = {4, 2, 3, 1}, next_labels[] = {-1, -1, -1, 2};
+                    for (int step = 0; step < 3 && resumed_ok; ++step) {
+                        if (step) {
+                            resumed_ok &= llama_adapter_training_compute(offloaded_layers, tokens, labels, &candidate_loss, nullptr, nullptr);
+                            resumed_ok &= llama_adapter_optimizer_accumulate(optimizer, offloaded_layers);
+                            resumed_ok &= llama_adapter_training_compute(resumed_training, tokens, labels, &resumed_loss, nullptr, nullptr);
+                            resumed_ok &= llama_adapter_optimizer_accumulate(resumed, resumed_training);
+                        }
+                        resumed_ok &= llama_adapter_training_compute(offloaded_layers, next_tokens, next_labels, &candidate_loss, nullptr, nullptr);
+                        resumed_ok &= llama_adapter_optimizer_accumulate(optimizer, offloaded_layers);
+                        resumed_ok &= llama_adapter_training_compute(resumed_training, next_tokens, next_labels, &resumed_loss, nullptr, nullptr);
+                        resumed_ok &= llama_adapter_optimizer_accumulate(resumed, resumed_training);
+                        const auto accumulated = snapshot(optimizer);
+                        resumed_ok &= !accumulated.empty() && accumulated == snapshot(resumed) &&
+                                llama_adapter_optimizer_pending_tokens(optimizer) == 4 && candidate_loss == resumed_loss;
+                        resumed_ok &= llama_adapter_optimizer_step(optimizer, 0.0001f) && llama_adapter_optimizer_step(resumed, 0.0001f);
+                        const auto completed = snapshot(optimizer);
+                        resumed_ok &= !completed.empty() && completed == snapshot(resumed) && completed != initial &&
+                                llama_adapter_optimizer_step_count(optimizer) == (uint64_t) step + 1;
+                    }
+                    std::vector<uint8_t> exported(llama_adapter_lora_export_buffer(adapter, nullptr, 0));
+                    std::vector<uint8_t> resumed_export(llama_adapter_lora_export_buffer(clone, nullptr, 0));
+                    resumed_ok &= !exported.empty() && llama_adapter_lora_export_buffer(adapter, exported.data(), exported.size()) == exported.size() &&
+                            llama_adapter_lora_export_buffer(clone, resumed_export.data(), resumed_export.size()) == resumed_export.size() &&
+                            exported == resumed_export && base == original;
+                }
+                check(resumed_ok, "activation optimizer resume reproduces three updates and exported adapter bytes");
+                check(!initial.empty() && llama_adapter_optimizer_load(optimizer, initial.data(), initial.size()) &&
+                        llama_adapter_training_compute(training, tokens, labels, &loss, nullptr, nullptr) && loss == first_loss,
+                        "activation optimizer test restores reference parameters and derivatives");
+                llama_adapter_training_free(resumed_training);
+                llama_adapter_optimizer_free(resumed);
+                llama_adapter_lora_free(clone);
+                llama_adapter_optimizer_free(optimizer);
+                check(device_equivalent(offloaded_layers), "activation graph refreshes after optimizer checkpoint restore");
                 if (layer_bytes) {
                     auto limited = delegated;
                     limited.activation_workspace_budget_bytes = layer_bytes - 1;
