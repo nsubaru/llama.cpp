@@ -1367,6 +1367,9 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::capacity_plan(uint3
         auto buft = ggml_backend_buffer_get_type(item.second.get());
         for (const auto & range : backing_ranges(item.first.get(), buft, capacity_cells(tokens))) result[buft] += range.size;
     }
+    // The context replaces the complete current cache charge with this plan.
+    // Rotation buffers are independent of capacity, but remain resident too.
+    for (const auto & item : attn_rot_bufs.memory_breakdown()) result[item.first] += item.second;
     return result;
 }
 

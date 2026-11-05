@@ -3021,6 +3021,16 @@ static std::pair<int, int> test_live_kv_capacity() {
                     check(initial_bytes <= maximum_kv && cache_bytes(growing) == initial_bytes &&
                         state(growing) == before_plan && llama_n_ctx_allocated(growing) == 256,
                         "planning preserves live backing, state and capacity");
+                    check(llama_set_n_ctx_allocated(growing, 1024), "commit the preflighted maximum before decoding");
+                    bool bounded = true;
+                    for (const auto & [type, actual] : llama_get_memory_breakdown(growing)) {
+                        const auto planned = maximum_plan.find(type);
+                        bounded &= planned != maximum_plan.end() &&
+                            actual.context + actual.compute <= planned->second.context + planned->second.compute;
+                    }
+                    check(bounded, "capacity plan includes every resident cache and compute buffer");
+                    check(llama_set_n_ctx_allocated(growing, 256) && state(growing) == before_plan,
+                        "restore empty initial backing after capacity plan verification");
                     bool equivalent = true;
                     for (int pos = 0; pos < 640 && equivalent; ++pos) {
                         if (pos >= (int) llama_n_ctx_allocated(growing))
