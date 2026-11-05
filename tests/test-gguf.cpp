@@ -1876,6 +1876,133 @@ static std::pair<int, int> test_sparse_loss() {
     return {pass, total};
 }
 
+static std::pair<int, int> test_gdn_parallel_gradients() {
+    int pass = 0, total = 0;
+    auto check = [&](bool ok, const char * name) {
+        ++total; pass += ok;
+        fprintf(stdout, "DeltaNet grouped backward %s: %s\n", name, ok ? "OK" : "FAIL");
+    };
+    for (const auto shape : {std::array<int, 3>{4, 4, 8}, {2, 4, 8}, {2, 3, 6}, {1, 2, 4}}) {
+        for (bool vector_gate : {false, true}) for (bool strided : {false, true}) {
+            constexpr int width = 4, tokens = 5, seqs = 2, snapshots = 2;
+            std::vector<float> reference;
+            size_t serial_scratch = 0;
+            for (int limit : {1, 2, 4, 16}) {
+                auto * ctx = ggml_init({16*1024*1024, nullptr, false});
+                ggml_tensor * owners[6], * inputs[6];
+                for (int input = 0; input < 6; ++input) {
+                    const int heads = input == 0 ? shape[0] : input == 1 ? shape[1] : shape[2];
+                    const int sequences = input == 0 ? 1 : seqs; // Q broadcasts across sequences; K does not.
+                    const int columns = input == 3 ? (vector_gate ? width : 1) : input == 4 ? 1 : width;
+                    if (input == 5) owners[input] = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, width, width, heads, sequences);
+                    else if (strided && input < 3) owners[input] = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, columns, tokens, heads, sequences);
+                    else owners[input] = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, columns, heads, tokens, sequences);
+                    inputs[input] = strided && input < 3 ? ggml_permute(ctx, owners[input], 0, 2, 1, 3) : owners[input];
+                    ggml_set_param(owners[input]);
+                    for (int64_t i = 0; i < ggml_nelements(owners[input]); ++i) {
+                        const float variation = 0.03f*(float) ((i*7 + input*3) % 11);
+                        ((float *) owners[input]->data)[i] = input == 3 ? -0.6f-variation : input == 4 ? 0.2f+variation : variation-0.12f;
+                    }
+                }
+                auto * output = ggml_gated_delta_net(ctx, inputs[0], inputs[1], inputs[2], inputs[3], inputs[4], inputs[5], snapshots);
+                ggml_gated_delta_net_set_backward_threads(output, limit);
+                auto * loss = ggml_sum(ctx, ggml_sqr(ctx, output));
+                ggml_set_loss(loss);
+                auto * graph = ggml_new_graph_custom(ctx, GGML_DEFAULT_GRAPH_SIZE, true);
+                ggml_build_forward_expand(graph, loss);
+                ggml_build_backward_expand(ctx, graph, nullptr);
+                auto * scratch = ggml_get_tensor(ctx, "gdn.backward_scratch");
+                bool ok = scratch != nullptr;
+                if (limit == 1) serial_scratch = ggml_nbytes(scratch);
+                int groups = shape[0], divisor = shape[1];
+                while (divisor) { const int next = groups % divisor; groups = divisor; divisor = next; }
+                check(ok && ggml_nbytes(scratch) == serial_scratch*(size_t) std::min(limit, groups),
+                    "planned scratch scales only with independent bounded workers");
+                for (int workers : {1, 2, 7}) for (int repeat = 0; repeat < 3; ++repeat) {
+                    ggml_graph_reset(graph);
+                    std::fill_n((float *) scratch->data, ggml_nelements(scratch), NAN);
+                    for (auto * owner : owners) {
+                        auto * gradient = ggml_graph_get_grad(graph, owner);
+                        std::fill_n((float *) gradient->data, ggml_nelements(gradient), NAN);
+                    }
+                    ok &= ggml_graph_compute_with_ctx(ctx, graph, workers) == GGML_STATUS_SUCCESS;
+                    std::vector<float> actual;
+                    for (auto * owner : owners) {
+                        auto * gradient = ggml_graph_get_grad(graph, owner);
+                        // A permuted owner's gradient can itself be a strided view.
+                        for (int64_t element = 0; element < ggml_nelements(gradient); ++element) {
+                            int64_t remaining = element;
+                            size_t byte_offset = 0;
+                            for (int axis = 0; axis < GGML_MAX_DIMS; ++axis) {
+                                byte_offset += (remaining % gradient->ne[axis])*gradient->nb[axis];
+                                remaining /= gradient->ne[axis];
+                            }
+                            actual.push_back(*(const float *) ((const char *) gradient->data + byte_offset));
+                        }
+                    }
+                    ok &= std::all_of(actual.begin(), actual.end(), [](float value) { return std::isfinite(value); });
+                    if (limit == 1 && workers == 1 && repeat == 0) reference = actual;
+                    ok &= actual.size() == reference.size() &&
+                        memcmp(actual.data(), reference.data(), actual.size()*sizeof(float)) == 0;
+                }
+                check(ok, "all derivatives match serial bytes across worker counts, poisoned buffers and repeats");
+                if (limit == 1) {
+                    // Independent double forward recurrence checks selected derivatives
+                    // from all six inputs, including shared Q/K and initial/final state.
+                    auto reference_loss = [&](int changed, int64_t element, double perturbation) {
+                        auto value = [&](int input, int x, int y, int z, int w) {
+                            const auto * t = inputs[input];
+                            const auto * address = (const float *) ((const char *) t->data+x*t->nb[0]+y*t->nb[1]+z*t->nb[2]+w*t->nb[3]);
+                            const int64_t index = address-(const float *) owners[input]->data;
+                            return (double) *address + (input == changed && index == element ? perturbation : 0.0);
+                        };
+                        double sum = 0;
+                        for (int seq = 0; seq < seqs; ++seq) for (int head = 0; head < shape[2]; ++head) {
+                            std::vector<double> state(width*width);
+                            for (int j = 0; j < width; ++j) for (int i = 0; i < width; ++i) state[j*width+i] = value(5, i, j, head, seq);
+                            for (int t = 0; t < tokens; ++t) for (int j = 0; j < width; ++j) {
+                                double prediction = 0;
+                                for (int i = 0; i < width; ++i) {
+                                    state[j*width+i] *= exp(value(3, vector_gate ? i : 0, head, t, seq));
+                                    prediction += state[j*width+i]*value(1, i, head%shape[1], t, seq);
+                                }
+                                const double delta = value(4, 0, head, t, seq)*(value(2, j, head, t, seq)-prediction);
+                                double attention = 0;
+                                for (int i = 0; i < width; ++i) {
+                                    state[j*width+i] += delta*value(1, i, head%shape[1], t, seq);
+                                    attention += state[j*width+i]*value(0, i, head%shape[0], t, 0)/sqrt((double) width);
+                                    if (t >= tokens-snapshots) sum += state[j*width+i]*state[j*width+i];
+                                }
+                                sum += attention*attention;
+                            }
+                        }
+                        return sum;
+                    };
+                    size_t offset = 0;
+                    const double expected_loss = reference_loss(-1, 0, 0);
+                    bool numeric = fabs(expected_loss-*(float *) loss->data) < 2e-6;
+                    if (!numeric) fprintf(stdout, "DeltaNet forward mismatch q=%d k=%d v=%d vector=%d strided=%d double=%.12g float=%.12g\n",
+                        shape[0], shape[1], shape[2], vector_gate, strided, expected_loss, *(float *) loss->data);
+                    for (int input = 0; input < 6; ++input) {
+                        const int64_t count = ggml_nelements(owners[input]);
+                        for (int64_t index : {int64_t(0), count/2, count-1}) {
+                            const double difference = (reference_loss(input, index, 1e-4)-reference_loss(input, index, -1e-4))/2e-4;
+                            const bool matched = fabs(difference-reference[offset+index]) < 2e-5*(1.0+fabs(difference));
+                            if (!matched) fprintf(stdout, "DeltaNet derivative mismatch q=%d k=%d v=%d vector=%d strided=%d input=%d index=%lld double=%.12g float=%.12g\n",
+                                shape[0], shape[1], shape[2], vector_gate, strided, input, (long long) index, difference, reference[offset+index]);
+                            numeric &= matched;
+                        }
+                        offset += count;
+                    }
+                    check(numeric, "independent double finite differences cover grouped, broadcast and strided inputs");
+                }
+                ggml_free(ctx);
+            }
+        }
+    }
+    return {pass, total};
+}
+
 static std::pair<int, int> test_routing_gradients() {
     int pass = 0, total = 0;
     for (const auto bounds : {std::pair<float, float>{-1.0f, 1.0f}, {-INFINITY, 1.0f}, {-1.0f, INFINITY}}) {
@@ -3517,6 +3644,11 @@ int main(int argc, char ** argv) {
     }
     {
         auto result = test_quantized_expert_gradients();
+        npass += result.first;
+        ntest += result.second;
+    }
+    {
+        auto result = test_gdn_parallel_gradients();
         npass += result.first;
         ntest += result.second;
     }

@@ -2713,6 +2713,12 @@ extern "C" {
             struct ggml_tensor  * state,
             int64_t               K);
 
+    // Bound CPU backward parallelism before building the backward graph. Default: one worker.
+    // Independent Q/K head groups own disjoint derivatives; shared-head contributions keep their order.
+    // Scratch is graph-owned and scales with min(max_threads, independent groups), not sequence truncation.
+    // Forward execution and inference are unchanged. max_threads must be in [1, 1024].
+    GGML_API void ggml_gated_delta_net_set_backward_threads(struct ggml_tensor * tensor, int max_threads);
+
     // DSA lightning indexer
     //
     // q:       [n_embd_idx, n_head_idx, n_batch, ne3 ]

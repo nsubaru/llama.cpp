@@ -211,7 +211,11 @@ static llama_adapter_training * training_init_graph(llama_model * model, llama_a
         ggml_set_loss(t->loss);
         ggml_build_forward_expand(graph, t->loss);
         bool has_parameters = false;
-        for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) has_parameters |= (ggml_graph_node(graph, i)->flags & GGML_TENSOR_FLAG_PARAM) != 0;
+        for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+            auto * node = ggml_graph_node(graph, i);
+            has_parameters |= (node->flags & GGML_TENSOR_FLAG_PARAM) != 0;
+            if (node->op == GGML_OP_GATED_DELTA_NET) ggml_gated_delta_net_set_backward_threads(node, params.n_threads);
+        }
         // The first layer can be entirely frozen. No derivative before its embedding lookup is required.
         if (has_parameters) ggml_build_backward_expand(ctx, graph, nullptr);
         for (const auto & entry : adapter->ab_map) for (auto * parameter : {entry.second.a, entry.second.b}) {
