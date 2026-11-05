@@ -40,6 +40,8 @@ set(LLAMA_CORE_SOURCES
     llama-quant.cpp
     llama-sampler.cpp
     llama-training.cpp
+    llama-training-device.cpp
+    llama-training-device.h
     llama-vocab.cpp
     unicode-data.cpp
     unicode.cpp

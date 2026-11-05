@@ -11350,6 +11350,144 @@ void ggml_compute_forward_gated_delta_net(
 }
 
 
+static float ggml_gdn_value(const struct ggml_tensor * t, int64_t x, int64_t y, int64_t z, int64_t w) {
+    return *(const float *) ((const char *) t->data + x*t->nb[0] + y*t->nb[1] + z*t->nb[2] + w*t->nb[3]);
+}
+
+static size_t ggml_gdn_index(const struct ggml_tensor * t, int64_t x, int64_t y, int64_t z, int64_t w) {
+    return (size_t) (x + t->ne[0]*(y + t->ne[1]*(z + t->ne[2]*w)));
+}
+
+static void ggml_gdn_recompute_step(struct ggml_tensor * const * args, float * state, int64_t head, int64_t seq, int64_t token) {
+    const struct ggml_tensor * k = args[1];
+    const struct ggml_tensor * v = args[2];
+    const struct ggml_tensor * g = args[3];
+    const int64_t width = v->ne[0];
+    const int64_t kh = head % k->ne[1];
+    const int64_t ks = seq / (v->ne[3] / k->ne[3]);
+    const float beta = ggml_gdn_value(args[4], 0, head, token, seq);
+    const float scalar_decay = g->ne[0] == 1 ? expf(ggml_gdn_value(g, 0, head, token, seq)) : 0.0f;
+    for (int64_t j = 0; j < width; ++j) {
+        float prediction = 0.0f;
+        for (int64_t i = 0; i < width; ++i) {
+            const float decay = g->ne[0] == 1 ? scalar_decay : expf(ggml_gdn_value(g, i, head, token, seq));
+            state[j*width+i] *= decay;
+            prediction += state[j*width+i] * ggml_gdn_value(k, i, kh, token, ks);
+        }
+        const float delta = beta * (ggml_gdn_value(v, j, head, token, seq) - prediction);
+        for (int64_t i = 0; i < width; ++i) state[j*width+i] += delta * ggml_gdn_value(k, i, kh, token, ks);
+    }
+}
+
+// Each worker owns independent Q/K head groups and square-root-spaced recurrent scratch.
+void ggml_compute_forward_gated_delta_net_back(const struct ggml_compute_params * params, struct ggml_tensor * dst) {
+    const int ith = params->ith, nth = params->nth;
+    const int64_t snapshots = ggml_get_op_params_i32(dst, 0);
+    struct ggml_tensor ** a = dst->src;
+    const int64_t width = a[2]->ne[0], heads = a[2]->ne[1], tokens = a[2]->ne[2], seqs = a[2]->ne[3];
+    const size_t state_size = (size_t) width * width;
+    const int64_t block = (int64_t) ceil(sqrt((double) tokens));
+    const int64_t blocks = (tokens + block - 1) / block;
+    GGML_ASSERT(a[7]->type == GGML_TYPE_F32 && ggml_is_contiguous(a[7]));
+    const int64_t groups = ggml_get_op_params_i32(dst, 2);
+    const int64_t reserved_workers = ggml_get_op_params_i32(dst, 1);
+    GGML_ASSERT(reserved_workers > 0 && ggml_nelements(a[7]) % reserved_workers == 0);
+    const int64_t per_worker = ggml_nelements(a[7]) / reserved_workers;
+    GGML_ASSERT(ggml_nelements(a[7]) % per_worker == 0);
+    // Cap dispatch to the graph-owned scratch reservation even when the thread pool is larger.
+    const int workers = (int) MIN(nth, ggml_nelements(a[7]) / per_worker);
+    if (ith >= workers) return;
+    float * scratch = (float *) a[7]->data + ith * per_worker;
+    float * boundaries = scratch;
+    float * window = boundaries + (blocks + 1) * state_size;
+    float * ds = window + (block + 1) * state_size;
+    float * derivatives[6];
+    size_t offset = 0;
+    for (int input = 0; input < 6; ++input) {
+        derivatives[input] = (float *) dst->data + offset;
+        offset += ggml_nelements(a[input]);
+    }
+    const float * grad = (const float *) a[6]->data;
+    const float scale = 1.0f / sqrtf((float) width);
+    const size_t attention_size = (size_t) ggml_nelements(a[2]);
+    for (int64_t group = ith; group < groups; group += workers) {
+        // No global memset: other workers can already be accumulating their own groups.
+        for (int input = 0; input < 6; ++input) {
+            const struct ggml_tensor * source = a[input];
+            const int64_t head_axis = input == 5 ? 2 : 1;
+            const int64_t row = source->ne[0] * (input == 5 ? source->ne[1] : 1);
+            const int64_t count = source->ne[head_axis];
+            const int64_t batches = ggml_nelements(source) / (row * count);
+            for (int64_t batch = 0; batch < batches; ++batch) for (int64_t head = group; head < count; head += groups) {
+                memset(derivatives[input] + (batch * count + head) * row, 0, row * sizeof(float));
+            }
+        }
+        for (int64_t seq = 0; seq < seqs; ++seq) for (int64_t head = group; head < heads; head += groups) {
+            const int64_t qh = head % a[0]->ne[1], kh = head % a[1]->ne[1];
+            const int64_t qs = seq / (seqs / a[0]->ne[3]), ks = seq / (seqs / a[1]->ne[3]);
+            for (int64_t j = 0; j < width; ++j) for (int64_t i = 0; i < width; ++i)
+                boundaries[j*width+i] = ggml_gdn_value(a[5], i, j, head, seq);
+            for (int64_t chunk = 0; chunk < blocks; ++chunk) {
+                float * next = boundaries + (chunk + 1)*state_size;
+                memcpy(next, boundaries + chunk*state_size, state_size*sizeof(float));
+                for (int64_t t = chunk*block; t < MIN(tokens, (chunk+1)*block); ++t) ggml_gdn_recompute_step(a, next, head, seq, t);
+            }
+            memset(ds, 0, state_size*sizeof(float));
+            for (int64_t chunk = blocks; chunk-- > 0;) {
+                const int64_t length = MIN(block, tokens - chunk*block);
+                memcpy(window, boundaries + chunk*state_size, state_size*sizeof(float));
+                for (int64_t local = 0; local < length; ++local) {
+                    memcpy(window + (local+1)*state_size, window + local*state_size, state_size*sizeof(float));
+                    ggml_gdn_recompute_step(a, window + (local+1)*state_size, head, seq, chunk*block+local);
+                }
+                for (int64_t local = length; local-- > 0;) {
+                    const int64_t t = chunk*block+local;
+                    const float * previous = window + local*state_size;
+                    const float * current = previous + state_size;
+                    const float beta = ggml_gdn_value(a[4], 0, head, t, seq);
+                    const float scalar_decay = a[3]->ne[0] == 1 ? expf(ggml_gdn_value(a[3], 0, head, t, seq)) : 0.0f;
+                    const int64_t slot = tokens - 1 - t;
+                    const float * state_grad = slot < snapshots ? grad + attention_size + (slot*seqs*heads + seq*heads+head)*state_size : NULL;
+                    float dbeta = 0.0f;
+                    for (int64_t j = 0; j < width; ++j) {
+                        const float dy = grad[ggml_gdn_index(a[2], j, head, t, seq)] * scale;
+                        float prediction = 0.0f;
+                        float ddelta = 0.0f;
+                        for (int64_t i = 0; i < width; ++i) {
+                            const size_t s = j*width+i;
+                            const float ki = ggml_gdn_value(a[1], i, kh, t, ks);
+                            const float qi = ggml_gdn_value(a[0], i, qh, t, qs);
+                            const float decay = a[3]->ne[0] == 1 ? scalar_decay : expf(ggml_gdn_value(a[3], i, head, t, seq));
+                            prediction += previous[s] * decay * ki;
+                            ds[s] += dy*qi + (state_grad ? state_grad[s] : 0.0f);
+                            ddelta += ds[s]*ki;
+                            derivatives[0][ggml_gdn_index(a[0], i, qh, t, qs)] += dy*current[s];
+                        }
+                        const float error = ggml_gdn_value(a[2], j, head, t, seq) - prediction;
+                        const float delta = beta*error;
+                        derivatives[2][ggml_gdn_index(a[2], j, head, t, seq)] += ddelta*beta;
+                        dbeta += ddelta*error;
+                        for (int64_t i = 0; i < width; ++i) {
+                            const size_t s = j*width+i;
+                            const int64_t gi = a[3]->ne[0] == 1 ? 0 : i;
+                            const float ki = ggml_gdn_value(a[1], i, kh, t, ks);
+                            const float decay = a[3]->ne[0] == 1 ? scalar_decay : expf(ggml_gdn_value(a[3], gi, head, t, seq));
+                            const float decayed = previous[s]*decay;
+                            const float dm = ds[s] - ddelta*beta*ki;
+                            derivatives[1][ggml_gdn_index(a[1], i, kh, t, ks)] += ds[s]*delta - ddelta*beta*decayed;
+                            derivatives[3][ggml_gdn_index(a[3], gi, head, t, seq)] += dm*decayed;
+                            ds[s] = dm*decay;
+                        }
+                    }
+                    derivatives[4][ggml_gdn_index(a[4], 0, head, t, seq)] += dbeta;
+                }
+            }
+            for (int64_t j = 0; j < width; ++j) for (int64_t i = 0; i < width; ++i)
+                derivatives[5][ggml_gdn_index(a[5], i, j, head, seq)] += ds[j*width+i];
+        }
+    }
+}
+
 // ggml_compute_forward_dsv4_hc_comb
 
 static void ggml_dsv4_hc_comb_norm_cols(float * comb, float eps) {

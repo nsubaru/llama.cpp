@@ -605,6 +605,7 @@ extern "C" {
         GGML_OP_OPT_STEP_SGD,
 
         GGML_OP_GLU,
+        GGML_OP_GATED_DELTA_NET_BACK,
 
         GGML_OP_COUNT,
     };
@@ -2718,6 +2719,21 @@ extern "C" {
     // Scratch is graph-owned and scales with min(max_threads, independent groups), not sequence truncation.
     // Forward execution and inference are unchanged. max_threads must be in [1, 1024].
     GGML_API void ggml_gated_delta_net_set_backward_threads(struct ggml_tensor * tensor, int max_threads);
+
+    // All six input derivatives, packed consecutively in logical Q/K/V/g/beta/state order.
+    // grad covers the attention output and K recurrent snapshots. Inputs are frozen.
+    // Graph-owned square-root-spaced recomputation scratch is bounded by max_workers [1, 1024].
+    GGML_API struct ggml_tensor * ggml_gated_delta_net_back(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * g,
+            struct ggml_tensor  * beta,
+            struct ggml_tensor  * state,
+            struct ggml_tensor  * grad,
+            int64_t               K,
+            int                   max_workers);
 
     // DSA lightning indexer
     //

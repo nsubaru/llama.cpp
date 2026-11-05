@@ -1,4 +1,5 @@
 #include "ggml.h"
+#include "ggml-cpp.h"
 #include "llama.h"
 #include "llama-training.h"
 #include "../src/llama-adapter.h"
@@ -27,6 +28,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <random>
 #include <limits>
 #include <map>
@@ -2410,6 +2412,11 @@ static std::pair<int, int> test_qwen_training() {
         ++total; pass += value;
         fprintf(stdout, "Qwen training %s: %s\n", label, value ? "OK" : "FAIL");
     };
+    const char * requested_backend = std::getenv("LLAMA_TEST_ACTIVATION_BACKEND");
+    if (requested_backend) ggml_backend_load_all();
+    ggml_backend_ptr activation_backend(ggml_backend_init_by_name(requested_backend ? requested_backend : "CPU", nullptr));
+    check(activation_backend != nullptr, "requested activation backend is available");
+    if (activation_backend) fprintf(stdout, "Qwen activation backend: %s\n", ggml_backend_name(activation_backend.get()));
     for (int variant : {0, 1, 2, 3}) {
         const bool mixed = variant == 1;
         const int embd = mixed ? 256 : 32;
@@ -2641,6 +2648,56 @@ static std::pair<int, int> test_qwen_training() {
             return ok;
         };
         check(equivalent(recomputed), "recomputed loss and every adapter gradient match full graph");
+        if (activation_backend) {
+            auto delegated = config;
+            delegated.activation_backend = activation_backend.get();
+            delegated.activation_workspace_budget_bytes = 128*1024*1024;
+            for (bool reuse : {false, true}) {
+                delegated.reuse_graph_buffers = reuse;
+                auto * offloaded = llama_adapter_training_init(model, adapter, delegated, error, sizeof(error));
+                auto * offloaded_layers = llama_adapter_training_init_checkpointed(model, adapter, delegated, nullptr, error, sizeof(error));
+                check(offloaded && offloaded_layers, "initialize activation-only complete and recomputed graphs");
+                const size_t device_bytes = llama_adapter_training_activation_workspace_size(offloaded);
+                const size_t layer_bytes = llama_adapter_training_activation_workspace_size(offloaded_layers);
+                const size_t selected = llama_adapter_training_activation_operation_count(offloaded);
+                check(selected > 0 && selected == llama_adapter_training_activation_operation_count(offloaded_layers),
+                    "activation delegation selects actual recurrent backward nodes");
+                check(layer_bytes > 0 && layer_bytes <= device_bytes && device_bytes <= delegated.activation_workspace_budget_bytes,
+                    "activation device allocation is separately bounded across recomputed stages");
+                check(equivalent(offloaded) && equivalent(offloaded_layers), "activation-only compute preserves every adapter gradient");
+                check(equivalent(offloaded) && equivalent(offloaded_layers), "activation-only repeat refreshes all transferred inputs");
+                float eval_loss = NAN;
+                check(offloaded && llama_adapter_training_evaluate(offloaded, tokens, labels, &eval_loss, nullptr, nullptr) &&
+                    fabsf(eval_loss-first_loss) < 2e-6f && llama_adapter_training_gradient(offloaded, first->name, nullptr, 0) == 0,
+                    "activation evaluation retains forward-only execution and invalidates gradients");
+                int cancelled_after = 0;
+                check(offloaded && !llama_adapter_training_compute(offloaded, tokens, labels, &loss, [](void * data) {
+                    return ++*static_cast<int *>(data) >= 8;
+                }, &cancelled_after) && cancelled_after >= 8 &&
+                    llama_adapter_training_failure_code(offloaded) == LLAMA_ADAPTER_TRAINING_FAILURE_CANCELLED &&
+                    llama_adapter_training_gradient(offloaded, first->name, nullptr, 0) == 0,
+                    "activation cancellation exposes no partial gradients");
+                check(equivalent(offloaded) && original == base, "activation cancellation recovery keeps mapped base immutable");
+                if (layer_bytes) {
+                    auto limited = delegated;
+                    limited.activation_workspace_budget_bytes = layer_bytes - 1;
+                    auto * refused_device = llama_adapter_training_init_checkpointed_ex(model, adapter, limited, nullptr,
+                            &failure, error, sizeof(error));
+                    check(!refused_device && failure == LLAMA_ADAPTER_TRAINING_FAILURE_RESOURCE_EXHAUSTED,
+                        "insufficient device workspace is refused before compute");
+                    llama_adapter_training_free(refused_device);
+                }
+                llama_adapter_training_free(offloaded);
+                llama_adapter_training_free(offloaded_layers);
+            }
+            delegated.activation_workspace_budget_bytes = 0;
+            auto * zero_budget = llama_adapter_training_init_checkpointed_ex(model, adapter, delegated, nullptr,
+                    &failure, error, sizeof(error));
+            check(!zero_budget && failure == LLAMA_ADAPTER_TRAINING_FAILURE_INVALID,
+                "activation backend requires an explicit device workspace budget");
+            llama_adapter_training_free(zero_budget);
+        }
+
         const size_t recomputed_workspace = llama_adapter_training_workspace_size(recomputed);
         fprintf(stdout, "Qwen %s charged workspace: full=%zu recomputed=%zu bytes\n", mixed ? "mixed" : "F32", workspace, recomputed_workspace);
         check(recomputed_workspace > 0 && recomputed_workspace < workspace, "recomputation reduces charged workspace");

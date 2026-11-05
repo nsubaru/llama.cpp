@@ -5220,6 +5220,74 @@ struct test_gated_delta_net : public test_case {
     }
 };
 
+// Compare all six backward outputs directly, including snapshot derivatives and
+// shared Q/K heads. No second-order differentiation or forward CUDA kernel is required.
+struct test_gated_delta_net_back : public test_case {
+    const int64_t width, qheads, kheads, heads, tokens, snapshots;
+    const bool vector_gate, permuted;
+    const int workers;
+
+    test_gated_delta_net_back(int64_t width, int64_t qheads, int64_t kheads, int64_t heads,
+            int64_t tokens, int64_t snapshots, bool vector_gate, bool permuted, int workers)
+        : width(width), qheads(qheads), kheads(kheads), heads(heads), tokens(tokens), snapshots(snapshots),
+          vector_gate(vector_gate), permuted(permuted), workers(workers) {}
+
+    std::string vars() override {
+        return VARS_TO_STR9(width, qheads, kheads, heads, tokens, snapshots, vector_gate, permuted, workers);
+    }
+
+    double max_nmse_err() override { return 2e-5; }
+    double err(const float * a, const float * b, size_t n) override {
+        double worst = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            if (!std::isfinite(a[i]) || !std::isfinite(b[i])) return std::numeric_limits<double>::infinity();
+            worst = std::max(worst, std::abs((double) a[i] - b[i]) / (1.0 + std::abs((double) a[i]) + std::abs((double) b[i])));
+        }
+        return worst;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto input = [&] (const char * name, int64_t count, int64_t seqs) {
+            ggml_tensor * storage = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, width,
+                    permuted ? tokens : count, permuted ? count : tokens, seqs);
+            ggml_set_name(storage, name);
+            return permuted ? ggml_permute(ctx, storage, 0, 2, 1, 3) : storage;
+        };
+        ggml_tensor * q = input("q", qheads, 1);
+        ggml_tensor * k = input("k", kheads, 2);
+        ggml_tensor * v = input("v", heads, 2);
+        ggml_tensor * g = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, vector_gate ? width : 1, heads, tokens, 2);
+        ggml_tensor * beta = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, heads, tokens, 2);
+        ggml_tensor * state = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, width, width, heads, 2);
+        ggml_tensor * upstream = ggml_new_tensor_1d(ctx, GGML_TYPE_F32,
+                ggml_nelements(v) + snapshots*ggml_nelements(state));
+        ggml_set_name(g, "g");
+        ggml_set_name(beta, "beta");
+        ggml_set_name(state, "state");
+        ggml_set_name(upstream, "upstream");
+        return ggml_gated_delta_net_back(ctx, q, k, v, g, beta, state, upstream, snapshots, workers);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 random(20261106);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+            if (ggml_is_view_op(t->op)) continue;
+            std::vector<float> values(ggml_nelements(t));
+            const bool poisoned = strcmp(t->name, "gdn.backward_scratch") == 0 || t->op != GGML_OP_NONE;
+            for (float & value : values) {
+                const float unit = (random() >> 8) / 16777216.0f;
+                if (poisoned) value = std::numeric_limits<float>::quiet_NaN();
+                else if (strcmp(t->name, "g") == 0) value = -3.0f + 2.99f*unit;
+                else if (strcmp(t->name, "beta") == 0) value = 0.1f + 0.8f*unit;
+                else value = (unit - 0.5f) * 0.6f;
+                if (strcmp(t->name, "q") == 0 || strcmp(t->name, "k") == 0) value /= sqrtf((float) width);
+            }
+            if (strcmp(t->name, "g") == 0) values[0] = -20.0f;
+            ggml_backend_tensor_set(t, values.data(), 0, values.size()*sizeof(float));
+        }
+    }
+};
+
 // GGML_OP_GATED_DELTA_NET + GGML_OP_CPY (recurrent cache fusion)
 struct test_gated_delta_net_cache_fusion : public test_case {
     const ggml_type type;
@@ -12729,6 +12797,23 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_moe_reduce(2048, 15, 40, false, true));
     test_cases.emplace_back(new test_moe_reduce(2048, 16, 32, false, true));
 
+    // Direct backward CPU/device agreement, with independent Q/K broadcasts and poisoned scratch.
+    for (int64_t width : {4, 128}) {
+        for (const auto & shape : {std::array<int64_t, 3>{4, 4, 8}, {2, 4, 8}, {2, 3, 6}, {1, 2, 4}}) {
+            for (bool vector_gate : {false, true}) {
+                for (bool permuted : {false, true}) {
+                    for (int workers : {1, 4}) {
+                        test_cases.emplace_back(new test_gated_delta_net_back(width, shape[0], shape[1], shape[2],
+                                5, 2, vector_gate, permuted, workers));
+                    }
+                }
+            }
+        }
+    }
+    for (int64_t snapshots : {1, 7}) {
+        test_cases.emplace_back(new test_gated_delta_net_back(16, 2, 2, 4, 3, snapshots, false, true, 2));
+        test_cases.emplace_back(new test_gated_delta_net_back(128, 4, 4, 8, 65, snapshots, true, false, 4));
+    }
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 2, 4, 3, 2));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 2, 4, 5, 1, 2, false, false, 2));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 1, 4, 5, 1, 2, true, true, 2));

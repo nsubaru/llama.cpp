@@ -1,4 +1,5 @@
 #include "llama-training.h"
+#include "llama-training-device.h"
 #include "llama-adapter.h"
 #include "llama-graph.h"
 #include "llama-model.h"
@@ -39,6 +40,9 @@ struct llama_adapter_training {
     llm_graph_params graph_params = {};
     std::map<std::string, ggml_tensor *> gradients;
     size_t workspace = 0;
+    llama_training_device activation_device;
+    size_t activation_workspace = 0;
+    size_t activation_operations = 0;
     bool valid = false;
     bool consumed = false;
     uint64_t supervised = 0;
@@ -83,6 +87,9 @@ static void validate_training_model(llama_model * model, llama_adapter_lora * ad
     if (!model || !adapter || adapter->model != model || adapter->ab_map.empty() || !adapter->alora_invocation_tokens.empty() ||
             !std::isfinite(adapter->alpha) || adapter->alpha <= 0) {
         throw std::runtime_error("training requires a matching initialized LoRA adapter");
+    }
+    if (params.activation_backend && !params.activation_workspace_budget_bytes) {
+        throw std::runtime_error("activation device offload requires a positive workspace budget");
     }
     const auto & h = model->hparams;
     if (model->arch != LLM_ARCH_QWEN3NEXT || h.n_layer() == 0 || h.n_layer() > 128 || h.n_expert_groups > 1) {
@@ -233,6 +240,12 @@ static llama_adapter_training * training_init_graph(llama_model * model, llama_a
                 throw std::runtime_error(std::string("CPU training operation unsupported: ") + ggml_op_name(ggml_graph_node(graph, i)->op));
             }
         }
+        std::string device_error;
+        const auto device_failure = t->activation_device.prepare(ctx, graph, params.activation_backend,
+                params.activation_workspace_budget_bytes, device_error);
+        if (device_failure != LLAMA_ADAPTER_TRAINING_FAILURE_NONE) throw training_failure(device_failure, device_error);
+        t->activation_workspace = t->activation_device.workspace_size();
+        t->activation_operations = t->activation_device.operation_count();
         size_t tensor_bytes;
         size_t allocator_metadata = 0;
         if (params.reuse_graph_buffers) {
@@ -260,6 +273,7 @@ static llama_adapter_training * training_init_graph(llama_model * model, llama_a
         t->plan = ggml_graph_plan(graph, params.n_threads, params.threadpool);
         t->workspace = checked_add(checked_add(metadata, allocator_metadata), tensor_bytes);
         t->workspace = checked_add(t->workspace, t->plan.work_size);
+        t->workspace = checked_add(t->workspace, t->activation_device.metadata_size());
         t->workspace = checked_add(t->workspace, params.n_tokens*(sizeof(llama_token) + sizeof(llama_pos)));
         if (t->workspace > params.workspace_budget_bytes) throw training_failure(LLAMA_ADAPTER_TRAINING_FAILURE_RESOURCE_EXHAUSTED,
             "training graph workspace exceeds budget: requires " + std::to_string(t->workspace) +
@@ -281,6 +295,8 @@ static llama_adapter_training * training_init_graph(llama_model * model, llama_a
             if (!t->buffer) throw training_failure(LLAMA_ADAPTER_TRAINING_FAILURE_RESOURCE_EXHAUSTED, "cannot allocate CPU training workspace");
             ggml_backend_buffer_clear(t->buffer.get(), 0);
         }
+        if (!t->activation_device.allocate()) throw training_failure(LLAMA_ADAPTER_TRAINING_FAILURE_RESOURCE_EXHAUSTED,
+            "cannot allocate recurrent activation device workspace");
         t->scratch.resize(t->plan.work_size);
         t->plan.work_data = t->scratch.data();
         return t.release();
@@ -325,7 +341,7 @@ llama_adapter_training * llama_adapter_training_init_checkpointed_ex(llama_model
         if (retained >= params.workspace_budget_bytes) throw training_failure(LLAMA_ADAPTER_TRAINING_FAILURE_RESOURCE_EXHAUSTED, "layer boundaries and adapter gradients exceed workspace budget");
         auto stage_params = params;
         stage_params.workspace_budget_bytes -= retained;
-        size_t peak = 0;
+        size_t peak = 0, activation_peak = 0, activation_operations = 0;
         uint32_t output_tile_tokens = params.output_tile_tokens ? params.output_tile_tokens : params.n_tokens;
         uint32_t ffn_tile_tokens = params.ffn_tile_tokens;
         std::vector<std::vector<std::string>> ffn_gradients(model->hparams.n_layer());
@@ -357,6 +373,8 @@ llama_adapter_training * llama_adapter_training_init_checkpointed_ex(llama_model
                     (head ? std::string("output-head preflight: ") : "layer " + std::to_string(layer) + " preflight: ") + reason);
                 if (head && !stage->gradients.empty()) throw std::runtime_error("tiled training requires a frozen output head");
                 peak = std::max(peak, stage->workspace);
+                activation_peak = std::max(activation_peak, stage->activation_workspace);
+                activation_operations = checked_add(activation_operations, stage->activation_operations);
                 for (const auto & entry : stage->gradients) {
                     if (!connected.insert(entry.first).second) throw std::runtime_error("adapter parameter is shared across training stages");
                     if (part == 2) ffn_gradients[layer].push_back(entry.first);
@@ -368,6 +386,8 @@ llama_adapter_training * llama_adapter_training_init_checkpointed_ex(llama_model
         t->error.reserve(512);
         t->model = model; t->adapter = adapter; t->config = params; t->checkpointed = true;
         t->retained_workspace = retained; t->workspace = checked_add(retained, peak);
+        t->activation_workspace = activation_peak;
+        t->activation_operations = activation_operations;
         t->output_tile_tokens = output_tile_tokens;
         t->ffn_tile_tokens = ffn_tile_tokens;
         t->ffn_gradients = std::move(ffn_gradients);
@@ -446,7 +466,8 @@ static float compute_checkpointed(llama_adapter_training * t, const llama_token 
     auto execute = [&](llama_adapter_training * stage, bool backward) {
         cancelled();
         ggml_graph_reset(stage->result->get_gf());
-        const auto status = ggml_graph_compute(backward ? stage->result->get_gf() : stage->forward, &stage->plan);
+        const auto status = stage->activation_device.compute(backward ? stage->result->get_gf() : stage->forward,
+                stage->plan, abort_callback, abort_data);
         if (status != GGML_STATUS_SUCCESS) throw training_failure(status == GGML_STATUS_ABORTED ? LLAMA_ADAPTER_TRAINING_FAILURE_CANCELLED :
             status == GGML_STATUS_ALLOC_FAILED ? LLAMA_ADAPTER_TRAINING_FAILURE_RESOURCE_EXHAUSTED : LLAMA_ADAPTER_TRAINING_FAILURE_INVALID,
             status == GGML_STATUS_ABORTED ? "training compute cancelled" : "training layer compute failed");
@@ -573,6 +594,14 @@ static float compute_checkpointed(llama_adapter_training * t, const llama_token 
 
 void llama_adapter_training_free(llama_adapter_training * training) { delete training; }
 
+size_t llama_adapter_training_activation_workspace_size(const llama_adapter_training * t) {
+    return t ? t->activation_workspace : 0;
+}
+
+size_t llama_adapter_training_activation_operation_count(const llama_adapter_training * t) {
+    return t ? t->activation_operations : 0;
+}
+
 size_t llama_adapter_training_workspace_size(const llama_adapter_training * training) { return training ? training->workspace : 0; }
 
 uint32_t llama_adapter_training_output_tile_tokens(const llama_adapter_training * training) {
@@ -624,7 +653,8 @@ static bool compute_loss(llama_adapter_training * t, const llama_token * tokens,
             ggml_graph_reset(t->result->get_gf());
             t->plan.abort_callback = abort_callback;
             t->plan.abort_callback_data = abort_data;
-            const auto status = ggml_graph_compute(gradients ? t->result->get_gf() : t->forward, &t->plan);
+            const auto status = t->activation_device.compute(gradients ? t->result->get_gf() : t->forward,
+                    t->plan, abort_callback, abort_data);
             if (status != GGML_STATUS_SUCCESS) throw training_failure(status == GGML_STATUS_ABORTED ? LLAMA_ADAPTER_TRAINING_FAILURE_CANCELLED :
             status == GGML_STATUS_ALLOC_FAILED ? LLAMA_ADAPTER_TRAINING_FAILURE_RESOURCE_EXHAUSTED : LLAMA_ADAPTER_TRAINING_FAILURE_INVALID,
             status == GGML_STATUS_ABORTED ? "training compute cancelled" : "training graph compute failed");
