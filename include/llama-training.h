@@ -28,6 +28,7 @@ extern "C" {
         size_t workspace_budget_bytes; // Graph metadata, tensor buffers and compute scratch; excludes borrowed model/adapter and C++ container overhead.
         struct ggml_threadpool * threadpool; // Optional borrowed pool, including for checkpointed stages; must outlive training.
         uint32_t output_tile_tokens;   // Checkpointed head: maximum supervised positions per tile; zero starts with the complete sequence.
+        bool reuse_graph_buffers;      // Reuse dead graph temporaries; false retains the independently allocated reference layout.
     };
 
     // Create a full reference forward/backward graph, retaining all intermediate activations.

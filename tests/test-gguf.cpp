@@ -16,6 +16,7 @@
 #include <unistd.h>
 #endif
 #include "ggml-backend.h"
+#include "ggml-alloc.h"
 #include "../ggml/src/ggml-impl.h"
 #include "../ggml/src/ggml-backend-impl.h"
 #include "gguf.h"
@@ -2208,8 +2209,9 @@ struct cpu_buffer_failure {
     std::atomic<uint32_t> calls{0};
     uint32_t fail_at;
     uint32_t failures = 0;
-    explicit cpu_buffer_failure(uint32_t fail_at) :
-            original(ggml_backend_cpu_buffer_type()->iface.alloc_buffer), fail_at(fail_at) {
+    bool poison;
+    explicit cpu_buffer_failure(uint32_t fail_at, bool poison = false) :
+            original(ggml_backend_cpu_buffer_type()->iface.alloc_buffer), fail_at(fail_at), poison(poison) {
         GGML_ASSERT(!active);
         active = this;
         ggml_backend_cpu_buffer_type()->iface.alloc_buffer = allocate;
@@ -2221,9 +2223,59 @@ struct cpu_buffer_failure {
     static ggml_backend_buffer_t allocate(ggml_backend_buffer_type_t type, size_t size) {
         auto & fault = *active;
         if (++fault.calls == fault.fail_at) { ++fault.failures; return nullptr; }
-        return fault.original(type, size);
+        auto * buffer = fault.original(type, size);
+        if (buffer && fault.poison) ggml_backend_buffer_clear(buffer, 0xff);
+        return buffer;
     }
 };
+
+static std::pair<int, int> test_graph_allocator_metadata() {
+    int pass = 0, total = 0;
+    auto check = [&](bool value, const char * label) {
+        ++total; pass += value;
+        fprintf(stdout, "Graph allocator metadata %s: %s\n", label, value ? "OK" : "FAIL");
+    };
+    auto make_graph = [](ggml_context * ctx, int nodes) {
+        auto * input = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 32);
+        ggml_set_input(input);
+        auto * output = input;
+        for (int i = 0; i < nodes; ++i) output = ggml_scale(ctx, output, 0.5f);
+        ggml_set_output(output);
+        auto * graph = ggml_new_graph_custom(ctx, 128, false);
+        ggml_build_forward_expand(graph, output);
+        return graph;
+    };
+    auto * large_ctx = ggml_init({1024*1024, nullptr, true});
+    auto * small_ctx = ggml_init({1024*1024, nullptr, true});
+    auto * large = make_graph(large_ctx, 64);
+    auto * small_graph = make_graph(small_ctx, 2);
+    auto * planner = ggml_gallocr_new(ggml_backend_cpu_buffer_type());
+    const size_t empty = ggml_gallocr_get_metadata_size(planner);
+    size_t bytes = 0;
+    ggml_gallocr_reserve_n_size(planner, large, nullptr, nullptr, &bytes);
+    const size_t planned = ggml_gallocr_get_metadata_size(planner);
+    check(ggml_gallocr_get_metadata_size(nullptr) == 0 && empty > 0 && planned > empty && bytes > 0 &&
+        ggml_gallocr_get_buffer_size(planner, 0) == 0, "size-only reservation accounts for planner state without payload allocation");
+    check(ggml_gallocr_reserve(planner, large) && ggml_gallocr_alloc_graph(planner, large) &&
+        ggml_gallocr_get_buffer_size(planner, 0) == bytes && ggml_gallocr_get_metadata_size(planner) == planned,
+        "allocated payload and metadata match their separate reservations");
+    ggml_gallocr_reserve_n_size(planner, small_graph, nullptr, nullptr, &bytes);
+    check(ggml_gallocr_get_metadata_size(planner) == planned, "smaller graph does not hide retained allocation-table capacity");
+    ggml_backend_buffer_type_t duplicate[] = {ggml_backend_cpu_buffer_type(), ggml_backend_cpu_buffer_type()};
+    auto * shared = ggml_gallocr_new_n(duplicate, 2);
+    auto * single = ggml_gallocr_new(duplicate[0]);
+    size_t sizes[2];
+    ggml_gallocr_reserve_n_size(shared, small_graph, nullptr, nullptr, sizes);
+    ggml_gallocr_reserve_n_size(single, small_graph, nullptr, nullptr, &bytes);
+    check(ggml_gallocr_get_metadata_size(shared) == ggml_gallocr_get_metadata_size(single) + 3*sizeof(void *),
+        "shared buffer type is charged once apart from descriptor-array slots");
+    ggml_gallocr_free(shared);
+    ggml_gallocr_free(single);
+    ggml_gallocr_free(planner);
+    ggml_free(large_ctx);
+    ggml_free(small_ctx);
+    return {pass, total};
+}
 
 static std::pair<int, int> test_qwen_training() {
     int pass = 0, total = 0;
@@ -2527,11 +2579,64 @@ static std::pair<int, int> test_qwen_training() {
         store.fail_clear = false;
         check(equivalent(spilled), "fresh checkpointed run recovers after failed attempts");
         check(llama_adapter_training_failure_code(spilled) == LLAMA_ADAPTER_TRAINING_FAILURE_NONE, "checkpointed success clears failure classification");
+        auto reusable_config = config;
+        reusable_config.reuse_graph_buffers = true;
+        llama_adapter_training * reused_full;
+        llama_adapter_training * reused_layers;
+        {
+            cpu_buffer_failure poisoned(0, true);
+            reused_full = llama_adapter_training_init(model, adapter, reusable_config, error, sizeof(error));
+            reused_layers = llama_adapter_training_init_checkpointed(model, adapter, reusable_config, &disk, error, sizeof(error));
+            check(equivalent(reused_full) && equivalent(reused_layers), "poisoned reusable graph storage preserves every derivative and complete objective");
+            // Repeated computation must not retain overwritten loss seeds, zero state,
+            // input buffers or output derivatives from the previous invocation.
+            check(equivalent(reused_full) && equivalent(reused_layers) && store.files.empty(), "reusable buffers preserve repeatability and scratch cleanup");
+        }
+        fprintf(stdout, "Qwen %s reusable workspace: full=%zu checkpointed=%zu; independent full=%zu checkpointed=%zu bytes\n",
+            mixed ? "mixed" : "F32", llama_adapter_training_workspace_size(reused_full),
+            llama_adapter_training_workspace_size(reused_layers), workspace, llama_adapter_training_workspace_size(spilled));
+        if (mixed && reused_full) {
+            check(llama_adapter_training_workspace_size(reused_full) < workspace, "mixed-format decoder graph reuses dead temporaries after accounting for planner metadata");
+            auto tight = reusable_config;
+            tight.workspace_budget_bytes = llama_adapter_training_workspace_size(reused_full);
+            auto * fitting = llama_adapter_training_init(model, adapter, tight, error, sizeof(error));
+            check(equivalent(fitting), "reusable complete graph fits its measured reservation");
+            llama_adapter_training_free(fitting);
+            tight.reuse_graph_buffers = false;
+            auto * denied = llama_adapter_training_init(model, adapter, tight, error, sizeof(error));
+            check(!denied && strstr(error, "requires") && strstr(error, "available"), "independent layout cannot silently exceed the smaller measured budget");
+            llama_adapter_training_free(denied);
+        }
+        if (reused_layers) {
+            cpu_buffer_failure fault(1);
+            check(!llama_adapter_training_compute(reused_layers, tokens, labels, &loss, nullptr, nullptr) && fault.failures == 1 &&
+                llama_adapter_training_failure_code(reused_layers) == LLAMA_ADAPTER_TRAINING_FAILURE_RESOURCE_EXHAUSTED &&
+                llama_adapter_training_gradient(reused_layers, first->name, nullptr, 0) == 0 && store.files.empty(),
+                "reusable decoder allocation failure is typed, clears scratch and exposes no partial gradients");
+        }
+        check(equivalent(reused_layers), "reusable graph recovers after allocation refusal");
+        int reused_abort_count = 0;
+        check(reused_full && !llama_adapter_training_compute(reused_full, tokens, labels, &loss, [](void * data) {
+            return ++*(int *) data >= 8;
+        }, &reused_abort_count) && reused_abort_count >= 8 &&
+            llama_adapter_training_failure_code(reused_full) == LLAMA_ADAPTER_TRAINING_FAILURE_CANCELLED &&
+            llama_adapter_training_gradient(reused_full, first->name, nullptr, 0) == 0,
+            "cancellation after reusable graph work exposes no partial gradient");
+        check(equivalent(reused_full), "repeated reusable graph restarts its complete objective after cancellation");
         auto tiled_config = config;
         tiled_config.output_tile_tokens = 1;
         auto * tiled_one = llama_adapter_training_init_checkpointed(model, adapter, tiled_config, &disk, error, sizeof(error));
         tiled_config.output_tile_tokens = 2;
         auto * tiled_two = llama_adapter_training_init_checkpointed(model, adapter, tiled_config, &disk, error, sizeof(error));
+        auto reusable_tiled_config = tiled_config;
+        reusable_tiled_config.reuse_graph_buffers = true;
+        auto * reused_tiled = llama_adapter_training_init_checkpointed(model, adapter, reusable_tiled_config, &disk, error, sizeof(error));
+        {
+            cpu_buffer_failure fault(5);
+            check(equivalent(reused_tiled) && fault.failures == 1 &&
+                llama_adapter_training_output_tile_tokens(reused_tiled) == 1 && store.files.empty(),
+                "reusable output buffers retain exact objective through a later-tile allocation refusal");
+        }
         check(tiled_one && tiled_two && llama_adapter_training_output_tile_tokens(tiled_one) == 1 &&
             llama_adapter_training_output_tile_tokens(tiled_two) == 2 && llama_adapter_training_output_tile_tokens(training) == 0 &&
             llama_adapter_training_output_tile_tokens(nullptr) == 0, "explicit output tiles preserve reference mode");
@@ -2600,7 +2705,7 @@ static std::pair<int, int> test_qwen_training() {
         for (const auto & objective : objectives) {
             float dense_loss = NAN;
             check(llama_adapter_training_compute(training, tokens, objective, &dense_loss, nullptr, nullptr), "dense changing-mask objective");
-            for (auto * candidate : {recomputed, spilled, tiled_one, tiled_two}) {
+            for (auto * candidate : {recomputed, spilled, tiled_one, tiled_two, reused_full, reused_layers, reused_tiled}) {
                 float compact_loss = NAN;
                 bool same = candidate && llama_adapter_training_compute(candidate, tokens, objective, &compact_loss, nullptr, nullptr);
                 same &= fabsf(compact_loss-dense_loss) < 2e-6f;
@@ -2626,6 +2731,9 @@ static std::pair<int, int> test_qwen_training() {
         check(llama_adapter_training_compute(training, tokens, labels, &loss, nullptr, nullptr), "restore original dense objective after mask comparisons");
         llama_adapter_training_free(tiled_one);
         llama_adapter_training_free(tiled_two);
+        llama_adapter_training_free(reused_full);
+        llama_adapter_training_free(reused_layers);
+        llama_adapter_training_free(reused_tiled);
         llama_adapter_training_free(spilled);
         llama_adapter_training_free(recomputed);
         if (variant == 2) {
@@ -3321,6 +3429,11 @@ int main(int argc, char ** argv) {
     }
     {
         auto result = test_concat_gradients();
+        npass += result.first;
+        ntest += result.second;
+    }
+    {
+        auto result = test_graph_allocator_metadata();
         npass += result.first;
         ntest += result.second;
     }

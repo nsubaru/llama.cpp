@@ -490,9 +490,11 @@ struct ggml_gallocr {
 
     struct node_alloc * node_allocs; // [n_nodes]
     int n_nodes;
+    int node_capacity;
 
     struct leaf_alloc * leaf_allocs; // [n_leafs]
     int n_leafs;
+    int leaf_capacity;
 };
 
 ggml_gallocr_t ggml_gallocr_new_n(ggml_backend_buffer_type_t * bufts, int n_bufs) {
@@ -848,10 +850,11 @@ static bool ggml_gallocr_reserve_n_impl(
     ggml_gallocr_alloc_graph_impl(galloc, graph, node_buffer_ids, leaf_buffer_ids);
 
     // set the node_allocs from the hash table
-    if (galloc->n_nodes < graph->n_nodes) {
+    if (galloc->node_capacity < graph->n_nodes) {
         free(galloc->node_allocs);
         galloc->node_allocs = calloc(graph->n_nodes, sizeof(struct node_alloc));
         GGML_ASSERT(galloc->node_allocs != NULL);
+        galloc->node_capacity = graph->n_nodes;
     }
     galloc->n_nodes = graph->n_nodes;
     for (int i = 0; i < graph->n_nodes; i++) {
@@ -881,10 +884,11 @@ static bool ggml_gallocr_reserve_n_impl(
             }
         }
     }
-    if (galloc->n_leafs < graph->n_leafs) {
+    if (galloc->leaf_capacity < graph->n_leafs) {
         free(galloc->leaf_allocs);
         galloc->leaf_allocs = calloc(graph->n_leafs, sizeof(galloc->leaf_allocs[0]));
         GGML_ASSERT(galloc->leaf_allocs != NULL);
+        galloc->leaf_capacity = graph->n_leafs;
     }
     galloc->n_leafs = graph->n_leafs;
     for (int i = 0; i < graph->n_leafs; i++) {
@@ -1095,6 +1099,31 @@ bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph * graph)
     }
 
     return true;
+}
+
+size_t ggml_gallocr_get_metadata_size(ggml_gallocr_t galloc) {
+    if (!galloc) {
+        return 0;
+    }
+    size_t size = sizeof(*galloc) + (size_t) galloc->n_buffers *
+        (sizeof(*galloc->bufts) + sizeof(*galloc->buffers) + sizeof(*galloc->buf_tallocs));
+    size += galloc->hash_set.size * (sizeof(*galloc->hash_set.keys) + sizeof(*galloc->hash_values));
+    size += ggml_bitset_size(galloc->hash_set.size) * sizeof(*galloc->hash_set.used);
+    size += (size_t) galloc->node_capacity * sizeof(*galloc->node_allocs);
+    size += (size_t) galloc->leaf_capacity * sizeof(*galloc->leaf_allocs);
+    for (int i = 0; i < galloc->n_buffers; ++i) {
+        bool shared = false;
+        for (int j = 0; j < i; ++j) {
+            shared |= galloc->buf_tallocs[i] == galloc->buf_tallocs[j];
+        }
+        if (!shared) {
+            // Reserve the virtual-buffer header before payload allocation as well.
+            const struct ggml_dyn_tallocr * planner = galloc->buf_tallocs[i];
+            size += sizeof(*planner) + sizeof(struct vbuffer);
+            size += (size_t) planner->n_chunks * sizeof(struct tallocr_chunk);
+        }
+    }
+    return size;
 }
 
 size_t ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_id) {

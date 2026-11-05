@@ -24,6 +24,7 @@ struct llama_adapter_training {
     llama_adapter_loras loras;
     std::unique_ptr<llm_graph_result> result;
     ggml_backend_buffer_ptr buffer;
+    std::unique_ptr<ggml_gallocr, decltype(&ggml_gallocr_free)> allocator{nullptr, ggml_gallocr_free};
     ggml_tensor * labels = nullptr;
     ggml_tensor * loss = nullptr;
     ggml_tensor * upstream_tensor = nullptr;
@@ -195,6 +196,12 @@ static llama_adapter_training * training_init_graph(llama_model * model, llama_a
         if (!t->forward_context) throw training_failure(LLAMA_ADAPTER_TRAINING_FAILURE_RESOURCE_EXHAUSTED, "cannot allocate forward graph metadata");
         t->forward = ggml_new_graph_custom(t->forward_context.get(), max_nodes, false);
         ggml_build_forward_expand(t->forward, forward_output);
+        if (params.reuse_graph_buffers) {
+            // Buffer liveness is planned for this exact node order. Forward-only
+            // evaluation must execute its prefix, not a different topological sort.
+            ggml_graph_clear(graph);
+            ggml_graph_cpy(t->forward, graph);
+        }
         ggml_set_loss(t->loss);
         ggml_build_forward_expand(graph, t->loss);
         bool has_parameters = false;
@@ -216,18 +223,57 @@ static llama_adapter_training * training_init_graph(llama_model * model, llama_a
                 throw std::runtime_error(std::string("CPU training operation unsupported: ") + ggml_op_name(ggml_graph_node(graph, i)->op));
             }
         }
+        size_t tensor_bytes;
+        size_t allocator_metadata = 0;
+        if (params.reuse_graph_buffers) {
+            // Model input setters also visit unused inputs (for example positions
+            // in the isolated head). Allocate every owned leaf before execution.
+            // Loss seeds and zero-state constants must not alias earlier work.
+            for (auto * tensor = ggml_get_first_tensor(ctx); tensor; tensor = ggml_get_next_tensor(ctx, tensor)) {
+                if (tensor->op == GGML_OP_NONE) {
+                    ggml_set_input(tensor);
+                    ggml_set_output(tensor);
+                    ggml_build_forward_expand(graph, tensor);
+                }
+            }
+            ggml_set_output(t->loss);
+            ggml_set_output(forward_output);
+            if (t->input_gradient) ggml_set_output(t->input_gradient);
+            for (const auto & entry : t->gradients) ggml_set_output(entry.second);
+            t->allocator.reset(ggml_gallocr_new(ggml_backend_cpu_buffer_type()));
+            if (!t->allocator) throw training_failure(LLAMA_ADAPTER_TRAINING_FAILURE_RESOURCE_EXHAUSTED, "cannot allocate training graph planner");
+            ggml_gallocr_reserve_n_size(t->allocator.get(), graph, nullptr, nullptr, &tensor_bytes);
+            allocator_metadata = ggml_gallocr_get_metadata_size(t->allocator.get());
+        } else {
+            tensor_bytes = ggml_backend_alloc_ctx_tensors_from_buft_size(ctx, ggml_backend_cpu_buffer_type());
+        }
         t->plan = ggml_graph_plan(graph, params.n_threads, params.threadpool);
-        t->workspace = checked_add(metadata, ggml_backend_alloc_ctx_tensors_from_buft_size(ctx, ggml_backend_cpu_buffer_type()));
+        t->workspace = checked_add(checked_add(metadata, allocator_metadata), tensor_bytes);
         t->workspace = checked_add(t->workspace, t->plan.work_size);
         t->workspace = checked_add(t->workspace, params.n_tokens*(sizeof(llama_token) + sizeof(llama_pos)));
         const size_t block = (size_t) ceil(sqrt((double) params.n_tokens));
         const size_t slots = (params.n_tokens + block - 1)/block + block + 3;
         t->workspace = checked_add(t->workspace, slots*model->hparams.ssm_d_state*model->hparams.ssm_d_state*sizeof(float));
-        if (t->workspace > params.workspace_budget_bytes) throw training_failure(LLAMA_ADAPTER_TRAINING_FAILURE_RESOURCE_EXHAUSTED, "training graph workspace exceeds budget");
+        if (t->workspace > params.workspace_budget_bytes) throw training_failure(LLAMA_ADAPTER_TRAINING_FAILURE_RESOURCE_EXHAUSTED,
+            "training graph workspace exceeds budget: requires " + std::to_string(t->workspace) +
+            " bytes, available " + std::to_string(params.workspace_budget_bytes));
         if (!allocate) return t.release();
-        t->buffer.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx, ggml_backend_cpu_buffer_type()));
-        if (!t->buffer) throw training_failure(LLAMA_ADAPTER_TRAINING_FAILURE_RESOURCE_EXHAUSTED, "cannot allocate CPU training workspace");
-        ggml_backend_buffer_clear(t->buffer.get(), 0);
+        if (t->allocator) {
+            if (!ggml_gallocr_reserve(t->allocator.get(), graph) || !ggml_gallocr_alloc_graph(t->allocator.get(), graph))
+                throw training_failure(LLAMA_ADAPTER_TRAINING_FAILURE_RESOURCE_EXHAUSTED, "cannot allocate reusable CPU training workspace");
+            if (ggml_gallocr_get_buffer_size(t->allocator.get(), 0) > tensor_bytes ||
+                    ggml_gallocr_get_metadata_size(t->allocator.get()) > allocator_metadata)
+                throw training_failure(LLAMA_ADAPTER_TRAINING_FAILURE_RESOURCE_EXHAUSTED, "training allocation exceeds its measured reservation");
+            // Initialize only leaves. Clearing every tensor would overwrite live
+            // inputs through storage deliberately reused by intermediate nodes.
+            for (auto * tensor = ggml_get_first_tensor(ctx); tensor; tensor = ggml_get_next_tensor(ctx, tensor)) {
+                if (tensor->op == GGML_OP_NONE) ggml_set_zero(tensor);
+            }
+        } else {
+            t->buffer.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx, ggml_backend_cpu_buffer_type()));
+            if (!t->buffer) throw training_failure(LLAMA_ADAPTER_TRAINING_FAILURE_RESOURCE_EXHAUSTED, "cannot allocate CPU training workspace");
+            ggml_backend_buffer_clear(t->buffer.get(), 0);
+        }
         t->scratch.resize(t->plan.work_size);
         t->plan.work_data = t->scratch.data();
         return t.release();
@@ -287,7 +333,8 @@ llama_adapter_training * llama_adapter_training_init_checkpointed_ex(llama_model
                     output_tile_tokens, (output_tile_tokens + 1)/2, params.n_tokens);
                 output_tile_tokens = (output_tile_tokens + 1)/2;
             }
-            if (!stage) throw training_failure(stage_failure, std::string("layer preflight: ")+reason);
+            if (!stage) throw training_failure(stage_failure,
+                (head ? std::string("output-head preflight: ") : "layer " + std::to_string(layer) + " preflight: ") + reason);
             if (head && !stage->gradients.empty()) throw std::runtime_error("tiled training requires a frozen output head");
             peak = std::max(peak, stage->workspace);
             for (const auto & entry : stage->gradients) {
