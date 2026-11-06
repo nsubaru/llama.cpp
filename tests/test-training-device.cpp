@@ -17,10 +17,12 @@ struct allocation_refusal {
     ggml_backend_buffer_type_t type;
     allocator original;
     bool permanent;
+    size_t fail_at;
+    size_t accepted_bytes = 0;
     std::vector<size_t> requests;
 
-    allocation_refusal(ggml_backend_t backend, bool permanent) :
-            type(ggml_backend_get_default_buffer_type(backend)), original(type->iface.alloc_buffer), permanent(permanent) {
+    allocation_refusal(ggml_backend_t backend, bool permanent, size_t fail_at = 1) :
+            type(ggml_backend_get_default_buffer_type(backend)), original(type->iface.alloc_buffer), permanent(permanent), fail_at(fail_at) {
         GGML_ASSERT(!active);
         active = this;
         type->iface.alloc_buffer = allocate;
@@ -32,8 +34,10 @@ struct allocation_refusal {
     static ggml_backend_buffer_t allocate(ggml_backend_buffer_type_t type, size_t size) {
         auto & fault = *active;
         fault.requests.push_back(size);
-        if (fault.permanent || fault.requests.size() == 1) return nullptr;
-        return fault.original(type, size);
+        if (fault.fail_at && (fault.permanent ? fault.requests.size() >= fault.fail_at : fault.requests.size() == fault.fail_at)) return nullptr;
+        auto * buffer = fault.original(type, size);
+        if (buffer) fault.accepted_bytes += ggml_backend_buffer_get_size(buffer);
+        return buffer;
     }
 };
 
@@ -154,7 +158,14 @@ int main(int argc, char ** argv) {
                     "select every complete recurrent operation");
             if (code != LLAMA_ADAPTER_TRAINING_FAILURE_NONE || device.operation_count() != (size_t) count) continue;
             const size_t initial = device.workspace_size();
-            if (!check(initial > 0 && device.allocate(), "allocate the full-concurrency reference")) continue;
+            check(device.allocated_size() == 0, "preflight reserves without reporting allocations");
+
+            {
+                allocation_refusal observed(backend.get(), false, 0);
+                if (!check(initial > 0 && device.allocate(), "allocate the full-concurrency reference")) continue;
+                check(device.allocated_size() == observed.accepted_bytes && device.allocated_size() > 0 &&
+                    device.allocated_size() <= initial, "measure the sum of actual backend buffers including alignment");
+            }
             const auto expected = full.compute(device);
             check(agrees(full.reference, expected) && full.input_values() == full.immutable_inputs,
                     "all derivatives agree with CPU and input tensors remain unchanged");
@@ -192,6 +203,8 @@ int main(int argc, char ** argv) {
                 allocated = dynamic.allocate();
                 check(allocated && fault.requests.size() == (size_t) count + 1 &&
                     fault.requests[1] < fault.requests[0], "retry a refused allocation with a smaller scratch reservation");
+                check(dynamic.allocated_size() == fault.accepted_bytes && dynamic.allocated_size() > 0 &&
+                    dynamic.allocated_size() < dynamic.workspace_size(), "allocation retry reports actual reduced bytes instead of reservation");
             }
             if (!allocated) continue;
             check(retried.compute(dynamic) == expected && retried.input_values() == retried.immutable_inputs,
@@ -205,8 +218,21 @@ int main(int argc, char ** argv) {
                 allocation_refusal fault(backend.get(), true);
                 check(!refused.allocate() && fault.requests.size() == 3 && fault.requests[0] > fault.requests[1] &&
                     fault.requests[1] > fault.requests[2], "stop persistent allocation failure at one complete group");
+                check(refused.allocated_size() == 0, "failed allocations are not counted as owned buffers");
             }
             check(exhausted.input_values() == exhausted.immutable_inputs, "refused work never alters inputs");
+
+            if (count == 2) {
+                fixture partial(vector_gate, strided, snapshots, count);
+                llama_training_device partially_allocated;
+                code = partially_allocated.prepare(partial.context.get(), partial.graph, backend.get(), 128*1024*1024, error);
+                if (!check(code == LLAMA_ADAPTER_TRAINING_FAILURE_NONE, "prepare partial-allocation failure")) continue;
+
+                allocation_refusal fault(backend.get(), true, 2);
+                check(!partially_allocated.allocate() && fault.requests.size() == 4 &&
+                    partially_allocated.allocated_size() == fault.accepted_bytes && fault.accepted_bytes > 0,
+                    "account for retained first-operation buffers when the second operation cannot allocate");
+            }
         }
     }
     fprintf(stdout, "Recurrent device retry: %d/%d checks passed on %s\n", passed, total, ggml_backend_name(backend.get()));

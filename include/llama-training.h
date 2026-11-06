@@ -88,6 +88,12 @@ extern "C" {
     // Checkpointed contexts report the largest stage reservation, not the sum across layers.
     LLAMA_API size_t llama_adapter_training_activation_workspace_size(const struct llama_adapter_training * training);
 
+    // Largest sum of owned activation buffer sizes in a successfully initialized stage, measured after allocation/retry.
+    // Checkpointed contexts retain the maximum across stages/calls; preflight alone allocates none and reports zero.
+    // Excludes failed stage initialization, backend pools, driver/context overhead and allocations owned by other contexts.
+    // Not total device/process allocation or the planned workspace. Zero for NULL or no allocated activation buffers.
+    LLAMA_API size_t llama_adapter_training_activation_buffer_peak_size(const struct llama_adapter_training * training);
+
     // Number of supported recurrent backward operations selected for offload across the complete training graph.
     // Unsupported operations continue on CPU. This is a preflight selection count, not executed GPU work.
     LLAMA_API size_t llama_adapter_training_activation_operation_count(const struct llama_adapter_training * training);

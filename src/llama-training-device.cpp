@@ -167,6 +167,15 @@ bool llama_training_device::allocate() {
     return true;
 }
 
+size_t llama_training_device::allocated_size() const {
+    size_t bytes = 0;
+    for (const auto & operation : operations) {
+        // Accepted buffers fit disjoint reservations whose sum was checked in prepare.
+        if (operation->buffer) bytes += ggml_backend_buffer_get_size(operation->buffer.get());
+    }
+    return bytes;
+}
+
 size_t llama_training_device::workspace_size() const { return workspace; }
 size_t llama_training_device::metadata_size() const { return metadata; }
 size_t llama_training_device::operation_count() const { return operations.size(); }

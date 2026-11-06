@@ -42,6 +42,7 @@ struct llama_adapter_training {
     size_t workspace = 0;
     llama_training_device activation_device;
     size_t activation_workspace = 0;
+    size_t activation_buffer_peak = 0;
     size_t activation_operations = 0;
     bool valid = false;
     bool consumed = false;
@@ -305,6 +306,7 @@ static llama_adapter_training * training_init_graph_once(llama_model * model, ll
         }
         if (!t->activation_device.allocate()) throw training_failure(LLAMA_ADAPTER_TRAINING_FAILURE_RESOURCE_EXHAUSTED,
             "cannot allocate recurrent activation device workspace");
+        t->activation_buffer_peak = t->activation_device.allocated_size();
         t->scratch.resize(t->plan.work_size);
         t->plan.work_data = t->scratch.data();
         return t.release();
@@ -480,6 +482,7 @@ static float compute_checkpointed(llama_adapter_training * t, const llama_token 
         std::unique_ptr<llama_adapter_training> stage(training_init_graph(t->model, t->adapter, part_params, layer, reason, sizeof(reason),
             true, &stage_failure, head_tokens, part));
         if (!stage) throw training_failure(stage_failure, std::string("layer execution: ")+reason);
+        t->activation_buffer_peak = std::max(t->activation_buffer_peak, stage->activation_buffer_peak);
         std::copy(tokens+offset, tokens+offset+part_params.n_tokens, stage->tokens.begin());
         stage->result->set_inputs(&stage->graph_params.ubatch);
         if (part == 2) {
@@ -623,6 +626,10 @@ void llama_adapter_training_free(llama_adapter_training * training) { delete tra
 
 size_t llama_adapter_training_activation_workspace_size(const llama_adapter_training * t) {
     return t ? t->activation_workspace : 0;
+}
+
+size_t llama_adapter_training_activation_buffer_peak_size(const llama_adapter_training * t) {
+    return t ? t->activation_buffer_peak : 0;
 }
 
 size_t llama_adapter_training_activation_operation_count(const llama_adapter_training * t) {

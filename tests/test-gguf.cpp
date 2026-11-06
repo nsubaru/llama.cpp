@@ -2756,6 +2756,12 @@ static std::pair<int, int> test_qwen_training() {
                     "activation delegation selects actual recurrent backward nodes");
                 check(layer_bytes > 0 && layer_bytes <= device_bytes && device_bytes <= delegated.activation_workspace_budget_bytes,
                     "activation device allocation is separately bounded across recomputed stages");
+                check(llama_adapter_training_activation_buffer_peak_size(offloaded) > 0 &&
+                    llama_adapter_training_activation_buffer_peak_size(offloaded) <= device_bytes &&
+                    llama_adapter_training_activation_buffer_peak_size(offloaded_layers) == 0 &&
+                    llama_adapter_training_activation_buffer_peak_size(nullptr) == 0,
+                    "owned activation buffers are measured only after real allocation");
+
                 auto device_equivalent = [&](llama_adapter_training * candidate) {
                     bool ok = equivalent(candidate);
                     double reference_energy = 0, difference_energy = 0, max_relative = 0;
@@ -2787,7 +2793,14 @@ static std::pair<int, int> test_qwen_training() {
                     return ok && parameters > 0 && reference_energy > 0 && mismatches == 0 && relative <= 5e-5;
                 };
                 check(device_equivalent(offloaded) && device_equivalent(offloaded_layers), "activation-only compute preserves every adapter gradient");
+                const size_t actual_peak = llama_adapter_training_activation_buffer_peak_size(offloaded_layers);
+                check(actual_peak > 0 && actual_peak <= layer_bytes &&
+                    actual_peak <= llama_adapter_training_activation_buffer_peak_size(offloaded),
+                    "recomputed allocation peak fits the largest complete stage");
+
                 check(device_equivalent(offloaded) && device_equivalent(offloaded_layers), "activation-only repeat refreshes all transferred inputs");
+                check(llama_adapter_training_activation_buffer_peak_size(offloaded_layers) == actual_peak,
+                    "repeated compute does not accumulate freed device buffer sizes");
                 float eval_loss = NAN;
                 check(offloaded && llama_adapter_training_evaluate(offloaded, tokens, labels, &eval_loss, nullptr, nullptr) &&
                     fabsf(eval_loss-first_loss) < 2e-6f && llama_adapter_training_gradient(offloaded, first->name, nullptr, 0) == 0,
