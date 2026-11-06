@@ -678,6 +678,32 @@ static void test_graph_optimize_alloc_dep() {
     GGML_ASSERT(!graph_reuses_allocation(true));
 }
 
+// Size planning must keep explicit placement and must not allocate payload buffers.
+static void test_reserve_size_explicit_backend() {
+    auto first = dummy_backend_init(SIZE_MAX);
+    auto second = dummy_backend_init(SIZE_MAX);
+    ggml_backend_t backends[] = { &first.context->backend, &second.context->backend };
+    ggml_backend_buffer_type_t types[] = { &first.buffer_type, &second.buffer_type };
+    ggml_backend_sched_ptr sched(ggml_backend_sched_new(backends, types, 2, 32, false, true));
+    auto [ctx, graph, ctx_ptr] = make_context();
+    auto * input = make_input_with_size(ctx, 64);
+    auto * output = ggml_scale(ctx, input, 2.0f);
+    ggml_set_output(output);
+    ggml_build_forward_expand(graph, output);
+    ggml_backend_sched_set_tensor_backend(sched.get(), output, backends[1]);
+    size_t sizes[2] = {};
+    GGML_ASSERT(ggml_backend_sched_reserve_size(sched.get(), graph, sizes));
+    GGML_ASSERT(ggml_backend_sched_get_tensor_backend(sched.get(), output) == backends[1]);
+    GGML_ASSERT(sizes[0] == 0 && sizes[1] >= 64);
+    GGML_ASSERT(first.context->allocated_total() == 0 && second.context->allocated_total() == 0);
+
+    ggml_backend_sched_reset(sched.get());
+    ggml_backend_sched_set_tensor_backend(sched.get(), output, backends[1]);
+    GGML_ASSERT(ggml_backend_sched_reserve(sched.get(), graph));
+    GGML_ASSERT(ggml_backend_sched_get_buffer_size(sched.get(), backends[0]) == sizes[0]);
+    GGML_ASSERT(ggml_backend_sched_get_buffer_size(sched.get(), backends[1]) == sizes[1]);
+}
+
 static void test_borrowed_weights() {
     auto [ctx, graph, ctx_ptr] = make_context();
     auto source = dummy_backend_init(SIZE_MAX);
@@ -1206,6 +1232,7 @@ int main() {
     run("test_buffer_size_zero", test_buffer_size_zero);
     run("test_reallocation", test_reallocation);
     run("test_graph_optimize_alloc_dep", test_graph_optimize_alloc_dep);
+    run("test_reserve_size_explicit_backend", test_reserve_size_explicit_backend);
     run("test_borrowed_weights", test_borrowed_weights);
     run("test_runtime_pool_admission", test_runtime_pool_admission);
     run("test_sparse_backing", test_sparse_backing);

@@ -2513,8 +2513,7 @@ bool ggml_backend_sched_reserve_size(ggml_backend_sched_t sched, struct ggml_cgr
     GGML_ASSERT((int)sched->hash_set.size >= measure_graph->n_nodes + measure_graph->n_leafs);
     GGML_ASSERT(sizes);
 
-    ggml_backend_sched_reset(sched);
-
+    // Preserve caller assignments, as in ggml_backend_sched_reserve. Reset before building the graph.
     ggml_backend_sched_synchronize(sched);
 
     if (!ggml_backend_sched_split_graph(sched, measure_graph)) return false;

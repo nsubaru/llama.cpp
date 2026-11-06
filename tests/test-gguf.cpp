@@ -2711,7 +2711,8 @@ static std::pair<int, int> test_qwen_training() {
                 const char * device_binding = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
                 auto settings = llama_adapter_optimizer_default_params();
                 auto * optimizer = llama_adapter_optimizer_init(adapter, settings, device_binding, error, sizeof(error));
-                auto * clone = llama_adapter_lora_init_training(model, names.data(), names.size(), 2, 4.0f, 17);
+                // Resume retains initialization provenance as well as parameter values.
+                auto * clone = llama_adapter_lora_init_training(model, names.data(), names.size(), 2, 4.0f, 20260920);
                 auto * resumed = clone ? llama_adapter_optimizer_init(clone, settings, device_binding, error, sizeof(error)) : nullptr;
                 auto * resumed_training = clone ? llama_adapter_training_init_checkpointed(model, clone, delegated, nullptr, error, sizeof(error)) : nullptr;
                 auto snapshot = [](llama_adapter_optimizer * selected_optimizer) {
@@ -2753,6 +2754,16 @@ static std::pair<int, int> test_qwen_training() {
                     resumed_ok &= !exported.empty() && llama_adapter_lora_export_buffer(adapter, exported.data(), exported.size()) == exported.size() &&
                             llama_adapter_lora_export_buffer(clone, resumed_export.data(), resumed_export.size()) == resumed_export.size() &&
                             exported == resumed_export && base == original;
+                }
+                if (!resumed_ok) {
+                    fprintf(stderr, "Activation resume failed variant=%d reuse=%d steps=%llu/%llu pending=%llu/%llu optimizer=%s resumed=%s training=%s resumed_training=%s\n",
+                            variant, (int) reuse,
+                            (unsigned long long) llama_adapter_optimizer_step_count(optimizer),
+                            (unsigned long long) llama_adapter_optimizer_step_count(resumed),
+                            (unsigned long long) llama_adapter_optimizer_pending_tokens(optimizer),
+                            (unsigned long long) llama_adapter_optimizer_pending_tokens(resumed),
+                            llama_adapter_optimizer_error(optimizer), llama_adapter_optimizer_error(resumed),
+                            llama_adapter_training_error(offloaded_layers), llama_adapter_training_error(resumed_training));
                 }
                 check(resumed_ok, "activation optimizer resume reproduces three updates and exported adapter bytes");
                 check(!initial.empty() && llama_adapter_optimizer_load(optimizer, initial.data(), initial.size()) &&
@@ -3610,8 +3621,17 @@ static std::pair<int, int> test_live_kv_capacity() {
                     bool bounded = true;
                     for (const auto & [type, actual] : llama_get_memory_breakdown(growing)) {
                         const auto planned = maximum_plan.find(type);
-                        bounded &= planned != maximum_plan.end() &&
+                        const bool buffer_bounded = planned != maximum_plan.end() &&
                             actual.context + actual.compute <= planned->second.context + planned->second.compute;
+                        if (!buffer_bounded) {
+                            fprintf(stderr, "live KV capacity: gpu=%d flash=%d quant=%s buffer=%s actual_context=%zu actual_compute=%zu planned_context=%zu planned_compute=%zu planned_present=%d\n",
+                                    (int) gpu, (int) flash, ggml_type_name(quant), ggml_backend_buft_name(type),
+                                    actual.context, actual.compute,
+                                    planned == maximum_plan.end() ? 0 : planned->second.context,
+                                    planned == maximum_plan.end() ? 0 : planned->second.compute,
+                                    (int) (planned != maximum_plan.end()));
+                        }
+                        bounded &= buffer_bounded;
                     }
                     check(bounded, "capacity plan includes every resident cache and compute buffer");
                     check(llama_set_n_ctx_allocated(growing, 256) && state(growing) == before_plan,
