@@ -10,7 +10,8 @@ extern "C" {
     struct llama_adapter_optimizer;
 
     // Classifies a failed graph initialization or compute without parsing diagnostic text.
-    // RESOURCE_EXHAUSTED permits a caller to release the failed context and retry with fewer workers.
+    // Initialization first reduces recurrent scratch concurrency on resource exhaustion.
+    // RESOURCE_EXHAUSTED means that retry could not fit; callers may release other resources.
     // A retry must keep the complete sequence, adapter, objective and uncommitted optimizer state.
     enum llama_adapter_training_failure {
         LLAMA_ADAPTER_TRAINING_FAILURE_NONE = 0,
@@ -36,6 +37,8 @@ extern "C" {
 
     // Create a full reference forward/backward graph, retaining all intermediate activations.
     // Uses zero initial recurrent state and no inference caches.
+    // Budget/allocation retries reduce independent recurrent scratch groups, never sequence content.
+    // CPU dispatch count is unchanged for other operations; no optimizer work occurs during initialization.
     // Supports CPU-accessible frozen weights and an F32 adapter from llama_adapter_lora_init_training.
     // The model and adapter must outlive the returned context. No other context may use or modify the adapter concurrently.
     // Returns NULL on unsupported configuration or insufficient workspace; error is optional and always terminated when capacity > 0.

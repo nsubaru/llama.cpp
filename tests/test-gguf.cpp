@@ -2406,6 +2406,83 @@ static std::pair<int, int> test_graph_allocator_metadata() {
     return {pass, total};
 }
 
+// Exercise graph rebuilds with multiple independent Q/K groups. All other Qwen
+// fixtures retain their original one-group dimensions and failure expectations.
+static std::pair<int, int> test_qwen_recurrent_retry(llama_model * model, llama_adapter_lora * adapter,
+        llama_adapter_training_params config) {
+    int pass = 0, total = 0;
+    auto check = [&](bool value, const char * label) {
+        ++total; pass += value;
+        fprintf(stdout, "Qwen recurrent CPU retry %s: %s\n", label, value ? "OK" : "FAIL");
+        return value;
+    };
+    auto parameters = [&]() {
+        std::vector<float> values;
+        for (const auto & entry : adapter->ab_map) for (auto * parameter : {entry.second.a, entry.second.b}) {
+            const auto * data = static_cast<const float *>(parameter->data);
+            values.insert(values.end(), data, data + ggml_nelements(parameter));
+        }
+        return values;
+    };
+    const auto immutable = parameters();
+    const llama_token tokens[] = {1, 3, 2, 4}, labels[] = {3, -1, 4, 5};
+    auto evaluate = [&](llama_adapter_training * training, float & loss, std::vector<float> & gradients) {
+        if (!training || !llama_adapter_training_compute(training, tokens, labels, &loss, nullptr, nullptr)) return false;
+        gradients.clear();
+        for (const auto & entry : adapter->ab_map) for (auto * parameter : {entry.second.a, entry.second.b}) {
+            const size_t offset = gradients.size(), count = ggml_nelements(parameter);
+            gradients.resize(offset + count);
+            if (llama_adapter_training_gradient(training, parameter->name, gradients.data() + offset, count) != count) return false;
+        }
+        return std::isfinite(loss) && parameters() == immutable;
+    };
+    for (bool reuse : {false, true}) for (bool checkpointed : {false, true}) {
+        config.reuse_graph_buffers = reuse;
+        char error[256];
+        auto initialize = [&](llama_adapter_training_params selected) {
+            return checkpointed ? llama_adapter_training_init_checkpointed(model, adapter, selected, nullptr, error, sizeof(error)) :
+                llama_adapter_training_init(model, adapter, selected, error, sizeof(error));
+        };
+        auto * reference = initialize(config);
+        float expected = NAN;
+        std::vector<float> expected_gradients;
+        if (!check(evaluate(reference, expected, expected_gradients), "complete reference gradients")) {
+            llama_adapter_training_free(reference);
+            continue;
+        }
+        auto tight = config;
+        tight.workspace_budget_bytes = llama_adapter_training_workspace_size(reference) - 1;
+        auto * bounded = initialize(tight);
+        float actual = NAN;
+        std::vector<float> gradients;
+        check(bounded && llama_adapter_training_workspace_size(bounded) <= tight.workspace_budget_bytes,
+                "strict CPU budget fits by reducing scratch concurrency");
+        check(evaluate(bounded, actual, gradients) && actual == expected && gradients == expected_gradients,
+                "budget retry preserves exact loss and every adapter derivative");
+        llama_adapter_training_free(bounded);
+
+        llama_adapter_training * recovered = nullptr;
+        {
+            // The first layer has full attention; the second is recurrent.
+            // Its first allocation fails before any recurrence or optimizer work.
+            cpu_buffer_failure fault(checkpointed ? 2 : 1);
+            recovered = initialize(config);
+            check(evaluate(recovered, actual, gradients) && fault.failures == 1 &&
+                    actual == expected && gradients == expected_gradients,
+                    "allocation refusal rebuilds the complete graph without partial gradients");
+        }
+        llama_adapter_training_free(recovered);
+        auto impossible = config;
+        impossible.workspace_budget_bytes = 1;
+        auto * refused = initialize(impossible);
+        check(!refused && strstr(error, "budget"), "impossible minimum fails without weakening its budget");
+        llama_adapter_training_free(refused);
+        check(parameters() == immutable, "all retries leave adapter parameters unchanged");
+        llama_adapter_training_free(reference);
+    }
+    return {pass, total};
+}
+
 static std::pair<int, int> test_qwen_training() {
     int pass = 0, total = 0;
     auto check = [&](bool value, const char * label) {
@@ -2417,8 +2494,11 @@ static std::pair<int, int> test_qwen_training() {
     ggml_backend_ptr activation_backend(ggml_backend_init_by_name(requested_backend ? requested_backend : "CPU", nullptr));
     check(activation_backend != nullptr, "requested activation backend is available");
     if (activation_backend) fprintf(stdout, "Qwen activation backend: %s\n", ggml_backend_name(activation_backend.get()));
-    for (int variant : {0, 1, 2, 3}) {
+    for (int variant : {0, 1, 2, 3, 4}) {
         const bool mixed = variant == 1;
+        const bool grouped = variant == 4;
+        const uint32_t state = grouped ? 64 : 8, rank = grouped ? 4 : 2, groups = grouped ? 2 : 1;
+        const uint32_t inner = state*rank, qkv = 2*state*groups + inner;
         const int embd = mixed ? 256 : 32;
         const int ffn = variant == 3 ? 4096 : embd;
         const uint32_t vocab = variant == 2 ? 16384 : 8;
@@ -2431,7 +2511,7 @@ static std::pair<int, int> test_qwen_training() {
                 {"expert_count", 4}, {"expert_used_count", 2}, {"expert_feed_forward_length", (uint32_t) ffn},
                 {"expert_shared_feed_forward_length", (uint32_t) ffn}, {"attention.head_count", 2}, {"attention.head_count_kv", 1},
                 {"attention.key_length", 16}, {"attention.value_length", 16}, {"rope.dimension_count", 16},
-                {"ssm.conv_kernel", 4}, {"ssm.inner_size", 16}, {"ssm.state_size", 8}, {"ssm.time_step_rank", 2}, {"ssm.group_count", 1}}) {
+                {"ssm.conv_kernel", 4}, {"ssm.inner_size", inner}, {"ssm.state_size", state}, {"ssm.time_step_rank", rank}, {"ssm.group_count", groups}}) {
             gguf_set_val_u32(meta, (std::string("qwen3next.") + setting.first).c_str(), setting.second);
         }
         const bool recurrent[] = {false, true, false};
@@ -2457,17 +2537,17 @@ static std::pair<int, int> test_qwen_training() {
             tensor(prefix + "post_attention_norm.weight", embd);
             if (il == 1) {
                 if (mixed) {
-                    tensor(prefix + "ssm_in.weight", embd, 48);
+                    tensor(prefix + "ssm_in.weight", embd, qkv + inner);
                 } else {
-                    tensor(prefix + "attn_qkv.weight", embd, 32);
-                    tensor(prefix + "attn_gate.weight", embd, 16);
+                    tensor(prefix + "attn_qkv.weight", embd, qkv);
+                    tensor(prefix + "attn_gate.weight", embd, inner);
                 }
-                tensor(prefix + "ssm_conv1d.weight", 4, 32);
-                tensor(prefix + "ssm_dt.bias", 2);
-                tensor(prefix + "ssm_a", 2);
-                tensor(prefix + "ssm_ba.weight", embd, 4);
-                tensor(prefix + "ssm_norm.weight", 8);
-                tensor(prefix + "ssm_out.weight", 16, embd);
+                tensor(prefix + "ssm_conv1d.weight", 4, qkv);
+                tensor(prefix + "ssm_dt.bias", rank);
+                tensor(prefix + "ssm_a", rank);
+                tensor(prefix + "ssm_ba.weight", embd, 2*rank);
+                tensor(prefix + "ssm_norm.weight", state);
+                tensor(prefix + "ssm_out.weight", inner, embd);
                 targets.emplace_back(prefix + "ssm_out.weight");
             } else {
                 tensor(prefix + "attn_q.weight", embd, 64);
@@ -2521,6 +2601,13 @@ static std::pair<int, int> test_qwen_training() {
             for (int64_t i = 0; i < ggml_nelements(entry.second.b); ++i) ((float *) entry.second.b->data)[i] = 0.01f*sinf((float) i);
         }
         llama_adapter_training_params config = {4, 2, 128*1024*1024};
+        if (grouped) {
+            const auto result = test_qwen_recurrent_retry(model, adapter, config);
+            pass += result.first; total += result.second;
+            check(base == original, "recurrent retries leave the mapped base unchanged");
+            llama_adapter_lora_free(adapter); llama_model_free(model);
+            continue;
+        }
         char error[256];
         auto * training = llama_adapter_training_init(model, adapter, config, error, sizeof(error));
         check(training != nullptr, "build complete causal graph");

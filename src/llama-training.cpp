@@ -137,9 +137,11 @@ static void validate_training_model(llama_model * model, llama_adapter_lora * ad
     }
 }
 
-static llama_adapter_training * training_init_graph(llama_model * model, llama_adapter_lora * adapter,
-        llama_adapter_training_params params, int layer, char * error, size_t error_capacity, bool allocate = true,
-        llama_adapter_training_failure * failure = nullptr, uint32_t output_tokens = 0, int layer_part = 0) {
+static llama_adapter_training * training_init_graph_once(llama_model * model, llama_adapter_lora * adapter,
+        llama_adapter_training_params params, int layer, char * error, size_t error_capacity, bool allocate,
+        llama_adapter_training_failure * failure, uint32_t output_tokens, int layer_part,
+        int recurrent_limit, int & recurrent_workers) {
+    recurrent_workers = 0;
     if (failure) *failure = LLAMA_ADAPTER_TRAINING_FAILURE_NONE;
     if (error && error_capacity) error[0] = '\0';
     try {
@@ -221,10 +223,16 @@ static llama_adapter_training * training_init_graph(llama_model * model, llama_a
         for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
             auto * node = ggml_graph_node(graph, i);
             has_parameters |= (node->flags & GGML_TENSOR_FLAG_PARAM) != 0;
-            if (node->op == GGML_OP_GATED_DELTA_NET) ggml_gated_delta_net_set_backward_threads(node, params.n_threads);
+            if (node->op == GGML_OP_GATED_DELTA_NET) ggml_gated_delta_net_set_backward_threads(node, recurrent_limit);
         }
         // The first layer can be entirely frozen. No derivative before its embedding lookup is required.
         if (has_parameters) ggml_build_backward_expand(ctx, graph, nullptr);
+        for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+            const auto * node = ggml_graph_node(graph, i);
+            if (node->op == GGML_OP_GATED_DELTA_NET_BACK) {
+                recurrent_workers = std::max(recurrent_workers, node->op_params[1]);
+            }
+        }
         for (const auto & entry : adapter->ab_map) for (auto * parameter : {entry.second.a, entry.second.b}) {
             auto * gradient = ggml_graph_get_grad(graph, parameter);
             if (!gradient && layer >= 0) continue;
@@ -308,6 +316,25 @@ static llama_adapter_training * training_init_graph(llama_model * model, llama_a
         initialization_failure(failure, LLAMA_ADAPTER_TRAINING_FAILURE_INVALID, error, error_capacity, e.what());
     }
     return nullptr;
+}
+
+// Retry only graph construction/allocation, before input execution or optimizer work.
+// The graph is discarded completely on failure; every token and loss label is retained.
+static llama_adapter_training * training_init_graph(llama_model * model, llama_adapter_lora * adapter,
+        llama_adapter_training_params params, int layer, char * error, size_t error_capacity, bool allocate = true,
+        llama_adapter_training_failure * failure = nullptr, uint32_t output_tokens = 0, int layer_part = 0) {
+    int recurrent_limit = params.n_threads;
+    for (;;) {
+        int recurrent_workers = 0;
+        llama_adapter_training_failure code;
+        auto * result = training_init_graph_once(model, adapter, params, layer, error, error_capacity, allocate,
+                &code, output_tokens, layer_part, recurrent_limit, recurrent_workers);
+        if (failure) *failure = code;
+        if (result || code != LLAMA_ADAPTER_TRAINING_FAILURE_RESOURCE_EXHAUSTED || recurrent_workers <= 1) return result;
+        recurrent_limit = (recurrent_workers + 1)/2;
+        fprintf(stderr, "adapter training: recurrent CPU %s retry, %d -> %d concurrent groups, %u complete tokens\n",
+                allocate ? "allocation" : "preflight", recurrent_workers, recurrent_limit, params.n_tokens);
+    }
 }
 
 llama_adapter_training * llama_adapter_training_init(llama_model * model, llama_adapter_lora * adapter,
