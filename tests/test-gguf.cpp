@@ -2752,8 +2752,9 @@ static std::pair<int, int> test_qwen_training() {
                 const size_t device_bytes = llama_adapter_training_activation_workspace_size(offloaded);
                 const size_t layer_bytes = llama_adapter_training_activation_workspace_size(offloaded_layers);
                 const size_t selected = llama_adapter_training_activation_operation_count(offloaded);
-                check(selected > 0 && selected == llama_adapter_training_activation_operation_count(offloaded_layers),
-                    "activation delegation selects actual recurrent backward nodes");
+                check(selected > 0 && (!grouped || selected == 2) &&
+                    selected == llama_adapter_training_activation_operation_count(offloaded_layers),
+                    "activation delegation selects supported recurrent forward and backward nodes");
                 check(layer_bytes > 0 && layer_bytes <= device_bytes && device_bytes <= delegated.activation_workspace_budget_bytes,
                     "activation device allocation is separately bounded across recomputed stages");
                 check(llama_adapter_training_activation_buffer_peak_size(offloaded) > 0 &&

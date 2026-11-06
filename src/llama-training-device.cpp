@@ -11,6 +11,8 @@ struct llama_training_device_operation {
     ggml_backend_t backend;
     ggml_tensor * original = nullptr;
     int snapshots = 0;
+    bool backward = false;
+    int input_count = 0;
     int workers = 0;
     size_t reserved_bytes = 0;
     std::vector<uint8_t> metadata;
@@ -32,15 +34,20 @@ struct llama_training_device_operation {
         context.reset(ggml_init({context_size, metadata.data(), true}));
         if (!context) return false;
         auto * ctx = context.get();
-        for (int input = 0; input < 7; ++input) {
+        for (int input = 0; input < input_count; ++input) {
             const auto * source = original->src[input];
             inputs[input] = ggml_new_tensor(ctx, source->type, 4, source->ne);
             std::memcpy(inputs[input]->nb, source->nb, sizeof(source->nb));
             ggml_set_name(inputs[input], source->name);
         }
-        output = ggml_gated_delta_net_back(ctx, inputs[0], inputs[1], inputs[2], inputs[3],
-                inputs[4], inputs[5], inputs[6], snapshots, worker_limit);
-        workers = output->op_params[1];
+        if (backward) {
+            output = ggml_gated_delta_net_back(ctx, inputs[0], inputs[1], inputs[2], inputs[3],
+                    inputs[4], inputs[5], inputs[6], snapshots, worker_limit);
+            workers = output->op_params[1];
+        } else {
+            output = ggml_gated_delta_net(ctx, inputs[0], inputs[1], inputs[2], inputs[3], inputs[4], inputs[5], snapshots);
+            workers = 1;
+        }
         graph = ggml_new_graph_custom(ctx, 32, false);
         ggml_build_forward_expand(graph, output);
         return true;
@@ -56,7 +63,7 @@ struct llama_training_device_operation {
         try {
             // Only recurrent activations and upstream derivatives cross the device boundary.
             // Strides (and their bounded holes) match the original CPU tensors exactly.
-            for (int input = 0; input < 7; ++input) {
+            for (int input = 0; input < operation.input_count; ++input) {
                 ggml_backend_tensor_set(operation.inputs[input], dst->src[input]->data, 0, ggml_nbytes(dst->src[input]));
             }
             operation.status = ggml_backend_graph_compute(operation.backend, operation.graph);
@@ -86,11 +93,16 @@ llama_adapter_training_failure llama_training_device::prepare(ggml_context * ctx
     }
     for (int index = 0; index < ggml_graph_n_nodes(graph); ++index) {
         ggml_tensor * original = ggml_graph_node(graph, index);
-        if (original->op != GGML_OP_GATED_DELTA_NET_BACK || !ggml_backend_supports_op(backend, original)) continue;
+        const bool backward = original->op == GGML_OP_GATED_DELTA_NET_BACK;
+        // Training forward execution retains only the final state. Other snapshot layouts stay on CPU.
+        const bool forward = original->op == GGML_OP_GATED_DELTA_NET && original->op_params[0] == 1;
+        if ((!backward && !forward) || !ggml_backend_supports_op(backend, original)) continue;
         auto operation = std::make_unique<llama_training_device_operation>();
         operation->backend = backend;
         operation->original = original;
         operation->snapshots = original->op_params[0];
+        operation->backward = backward;
+        operation->input_count = backward ? 7 : 6;
         if (!operation->build(original->op_params[1])) {
             error = "cannot allocate activation device graph metadata";
             return LLAMA_ADAPTER_TRAINING_FAILURE_RESOURCE_EXHAUSTED;
