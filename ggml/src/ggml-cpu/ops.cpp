@@ -4710,11 +4710,13 @@ static void ggml_compute_forward_out_prod_q_f32(
 
     float * wdata = (float *) params->wdata + (ne0 + CACHE_LINE_SIZE_F32) * ith;
 
-    for (int64_t ir = ir0; ir < ir1; ++ir) {
+    for (int64_t ir = ir0; ir < ir1;) {
         // dst indices
         const int64_t i3 = ir/(ne2*ne1);
         const int64_t i2 = (ir - i3*ne2*ne1)/ne1;
         const int64_t i1 = (ir - i3*ne2*ne1 - i2*ne1);
+        // Share one decoded weight row without crossing a batch plane or thread boundary.
+        const int64_t rows = MIN(4, MIN(ir1 - ir, ne1 - i1));
 
         const int64_t i02 = i2;
         const int64_t i03 = i3;
@@ -4727,12 +4729,15 @@ static void ggml_compute_forward_out_prod_q_f32(
             const int64_t i11 = i01;
 
             float * s0 = (float *) ((char *) src0->data + (          i01*nb01 + i02*nb02 + i03*nb03));
-            float * s1 = (float *) ((char *) src1->data + (i1*nb10 + i11*nb11 + i12*nb12 + i13*nb13));
-            float * d  = (float *) ((char *)  dst->data + (          i1*nb1 + i2*nb2 + i3*nb3));
 
             dequantize_row_q(s0, wdata, ne0);
-            ggml_vec_mad_f32(ne0, d, wdata, *s1);
+            for (int64_t row = 0; row < rows; ++row) {
+                const float * s1 = (const float *) ((const char *) src1->data + ((i1 + row)*nb10 + i11*nb11 + i12*nb12 + i13*nb13));
+                float * d = (float *) ((char *) dst->data + ((i1 + row)*nb1 + i2*nb2 + i3*nb3));
+                ggml_vec_mad_f32(ne0, d, wdata, *s1);
+            }
         }
+        ir += rows;
     }
 }
 
@@ -4777,10 +4782,12 @@ static void ggml_compute_forward_out_prod_16_f32(
 
     float * wdata = (float *) params->wdata + (ne0 + CACHE_LINE_SIZE_F32) * ith;
 
-    for (int64_t ir = ir0; ir < ir1; ++ir) {
+    for (int64_t ir = ir0; ir < ir1;) {
         const int64_t i3 = ir/(ne2*ne1);
         const int64_t i2 = (ir - i3*ne2*ne1)/ne1;
         const int64_t i1 = (ir - i3*ne2*ne1 - i2*ne1);
+        // Share one decoded weight row without crossing a batch plane or thread boundary.
+        const int64_t rows = MIN(4, MIN(ir1 - ir, ne1 - i1));
 
         const int64_t i02 = i2;
         const int64_t i03 = i3;
@@ -4788,19 +4795,21 @@ static void ggml_compute_forward_out_prod_16_f32(
         const int64_t i12 = i2;
         const int64_t i13 = i3;
 
-        float * d = (float *) ((char *) dst->data + (i1*nb1 + i2*nb2 + i3*nb3));
-
         for (int64_t i01 = 0; i01 < ne01; ++i01) {
             const int64_t i11 = i01;
             ggml_fp16_t * s0 = (ggml_fp16_t *) ((char *) src0->data + (i01*nb01 + i02*nb02 + i03*nb03));
-            float * s1 = (float *) ((char *) src1->data + (i1*nb10 + i11*nb11 + i12*nb12 + i13*nb13));
             if (src0->type == GGML_TYPE_F16) {
                 ggml_fp16_to_fp32_row(s0, wdata, ne0);
             } else {
                 ggml_bf16_to_fp32_row((const ggml_bf16_t *) s0, wdata, ne0);
             }
-            ggml_vec_mad_f32(ne0, d, wdata, *s1);
+            for (int64_t row = 0; row < rows; ++row) {
+                const float * s1 = (const float *) ((const char *) src1->data + ((i1 + row)*nb10 + i11*nb11 + i12*nb12 + i13*nb13));
+                float * d = (float *) ((char *) dst->data + ((i1 + row)*nb1 + i2*nb2 + i3*nb3));
+                ggml_vec_mad_f32(ne0, d, wdata, *s1);
+            }
         }
+        ir += rows;
     }
 }
 
