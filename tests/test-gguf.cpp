@@ -2407,7 +2407,7 @@ static std::pair<int, int> test_graph_allocator_metadata() {
 }
 
 // Exercise graph rebuilds with multiple independent Q/K groups. All other Qwen
-// fixtures retain their original one-group dimensions and failure expectations.
+// fixtures retain their original one-group dimensions.
 static std::pair<int, int> test_qwen_recurrent_retry(llama_model * model, llama_adapter_lora * adapter,
         llama_adapter_training_params config) {
     int pass = 0, total = 0;
@@ -2618,7 +2618,12 @@ static std::pair<int, int> test_qwen_training() {
         const size_t workspace = llama_adapter_training_workspace_size(training);
         check(workspace > 0 && workspace <= config.workspace_budget_bytes, "workspace accounting");
         auto too_small = config;
-        too_small.workspace_budget_bytes = workspace - 1;
+        too_small.n_threads = 1;
+        auto * minimum = llama_adapter_training_init(model, adapter, too_small, error, sizeof(error));
+        const size_t minimum_workspace = llama_adapter_training_workspace_size(minimum);
+        check(minimum && minimum_workspace > 1, "measure minimum-concurrency CPU workspace");
+        llama_adapter_training_free(minimum);
+        too_small.workspace_budget_bytes = minimum_workspace > 1 ? minimum_workspace - 1 : 1;
         auto * rejected = llama_adapter_training_init(model, adapter, too_small, error, sizeof(error));
         check(rejected == nullptr && strstr(error, "budget"), "reject insufficient workspace");
         llama_adapter_training_free(rejected);
@@ -2863,7 +2868,13 @@ static std::pair<int, int> test_qwen_training() {
                 check(device_equivalent(offloaded_layers), "activation graph refreshes after optimizer checkpoint restore");
                 if (layer_bytes) {
                     auto limited = delegated;
-                    limited.activation_workspace_budget_bytes = layer_bytes - 1;
+                    limited.n_threads = 1;
+                    auto * minimum_device = llama_adapter_training_init_checkpointed_ex(model, adapter, limited, nullptr,
+                            &failure, error, sizeof(error));
+                    const size_t minimum_bytes = llama_adapter_training_activation_workspace_size(minimum_device);
+                    check(minimum_device && minimum_bytes > 1, "measure minimum-concurrency device workspace");
+                    llama_adapter_training_free(minimum_device);
+                    limited.activation_workspace_budget_bytes = minimum_bytes > 1 ? minimum_bytes - 1 : 1;
                     auto * refused_device = llama_adapter_training_init_checkpointed_ex(model, adapter, limited, nullptr,
                             &failure, error, sizeof(error));
                     check(!refused_device && failure == LLAMA_ADAPTER_TRAINING_FAILURE_RESOURCE_EXHAUSTED,
