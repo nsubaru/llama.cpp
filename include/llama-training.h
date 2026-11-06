@@ -30,8 +30,8 @@ extern "C" {
         uint32_t output_tile_tokens;   // Checkpointed head: maximum supervised positions per tile; zero starts with the complete sequence.
         bool reuse_graph_buffers;      // Reuse dead graph temporaries; false retains the independently allocated reference layout.
         uint32_t ffn_tile_tokens;      // Checkpointed decoder: split attention from token-local FFN work; zero retains complete-layer stages.
-        ggml_backend_t activation_backend; // Optional borrowed backend for supported recurrent backward operations; base weights and optimizer stay on CPU.
-        size_t activation_workspace_budget_bytes; // Separate device allocation ceiling; backend and budget must outlive the training context.
+        ggml_backend_t activation_backend; // Optional borrowed backend, kept alive through training; supported recurrent backward operations only, with base and optimizer on CPU.
+        size_t activation_workspace_budget_bytes; // Separate device allocation ceiling; recurrent scratch concurrency shrinks on budget/allocation failure, retaining complete sequences.
     };
 
     // Create a full reference forward/backward graph, retaining all intermediate activations.

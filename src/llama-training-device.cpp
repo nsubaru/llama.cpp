@@ -2,12 +2,17 @@
 #include "ggml-alloc.h"
 #include "ggml-cpp.h"
 
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <new>
 
 struct llama_training_device_operation {
     ggml_backend_t backend;
+    ggml_tensor * original = nullptr;
+    int snapshots = 0;
+    int workers = 0;
+    size_t reserved_bytes = 0;
     std::vector<uint8_t> metadata;
     ggml_context_ptr context;
     ggml_backend_buffer_ptr buffer;
@@ -15,6 +20,35 @@ struct llama_training_device_operation {
     ggml_tensor * inputs[7] = {};
     ggml_tensor * output = nullptr;
     ggml_status status = GGML_STATUS_SUCCESS;
+
+    bool build(int worker_limit) {
+        // All inputs, sequence positions and output derivatives retain their full
+        // shapes. Only the number of independent recurrent scratch planes changes.
+        // Release storage before resetting metadata containing its tensor bindings.
+        buffer.reset();
+        context.reset();
+        const size_t context_size = 32*ggml_tensor_overhead() + ggml_graph_overhead_custom(32, false);
+        metadata.resize(context_size);
+        context.reset(ggml_init({context_size, metadata.data(), true}));
+        if (!context) return false;
+        auto * ctx = context.get();
+        for (int input = 0; input < 7; ++input) {
+            const auto * source = original->src[input];
+            inputs[input] = ggml_new_tensor(ctx, source->type, 4, source->ne);
+            std::memcpy(inputs[input]->nb, source->nb, sizeof(source->nb));
+            ggml_set_name(inputs[input], source->name);
+        }
+        output = ggml_gated_delta_net_back(ctx, inputs[0], inputs[1], inputs[2], inputs[3],
+                inputs[4], inputs[5], inputs[6], snapshots, worker_limit);
+        workers = output->op_params[1];
+        graph = ggml_new_graph_custom(ctx, 32, false);
+        ggml_build_forward_expand(graph, output);
+        return true;
+    }
+
+    size_t required_bytes() const {
+        return ggml_backend_alloc_ctx_tensors_from_buft_size(context.get(), ggml_backend_get_default_buffer_type(backend));
+    }
 
     static void execute(ggml_tensor * dst, int ith, int nth, void * user_data) {
         if (ith != 0) return;
@@ -55,56 +89,80 @@ llama_adapter_training_failure llama_training_device::prepare(ggml_context * ctx
         if (original->op != GGML_OP_GATED_DELTA_NET_BACK || !ggml_backend_supports_op(backend, original)) continue;
         auto operation = std::make_unique<llama_training_device_operation>();
         operation->backend = backend;
-        const size_t context_size = 32*ggml_tensor_overhead() + ggml_graph_overhead_custom(32, false);
-        operation->metadata.resize(context_size);
-        operation->context.reset(ggml_init({context_size, operation->metadata.data(), true}));
-        if (!operation->context) {
+        operation->original = original;
+        operation->snapshots = original->op_params[0];
+        if (!operation->build(original->op_params[1])) {
             error = "cannot allocate activation device graph metadata";
             return LLAMA_ADAPTER_TRAINING_FAILURE_RESOURCE_EXHAUSTED;
         }
-        auto * device_ctx = operation->context.get();
-        for (int input = 0; input < 7; ++input) {
-            const ggml_tensor * source = original->src[input];
-            operation->inputs[input] = ggml_new_tensor(device_ctx, source->type, 4, source->ne);
-            std::memcpy(operation->inputs[input]->nb, source->nb, sizeof(source->nb));
-            ggml_set_name(operation->inputs[input], source->name);
-        }
-        auto ** inputs = operation->inputs;
-        operation->output = ggml_gated_delta_net_back(device_ctx, inputs[0], inputs[1], inputs[2], inputs[3],
-                inputs[4], inputs[5], inputs[6], original->op_params[0], original->op_params[1]);
-        operation->graph = ggml_new_graph_custom(device_ctx, 32, false);
-        ggml_build_forward_expand(operation->graph, operation->output);
         bool supported = true;
         for (int node = 0; node < ggml_graph_n_nodes(operation->graph); ++node) {
             supported &= ggml_backend_supports_op(backend, ggml_graph_node(operation->graph, node));
         }
         if (!supported) continue;
-        const size_t bytes = ggml_backend_alloc_ctx_tensors_from_buft_size(device_ctx, ggml_backend_get_default_buffer_type(backend));
-        if (!bytes || bytes > budget - workspace) {
-            error = "recurrent activation device workspace exceeds its budget";
-            return LLAMA_ADAPTER_TRAINING_FAILURE_RESOURCE_EXHAUSTED;
-        }
-        if (context_size > std::numeric_limits<size_t>::max() - metadata) {
+        if (operation->metadata.size() > std::numeric_limits<size_t>::max() - metadata) {
             error = "activation device metadata size overflow";
             return LLAMA_ADAPTER_TRAINING_FAILURE_INVALID;
         }
-        // Preserve the tensor object used by all existing derivative views. Only
-        // its implementation changes; its sources, shape and CPU allocation remain.
+        metadata += operation->metadata.size();
+        operations.push_back(std::move(operation));
+    }
+    // Plan the complete graph before replacing CPU nodes. A tight total budget
+    // can require reducing concurrency in earlier as well as later operations.
+    for (;;) {
+        workspace = 0;
+        for (auto & operation : operations) {
+            const size_t bytes = operation->required_bytes();
+            if (!bytes || bytes > std::numeric_limits<size_t>::max() - workspace) {
+                error = "invalid recurrent activation device reservation";
+                return LLAMA_ADAPTER_TRAINING_FAILURE_RESOURCE_EXHAUSTED;
+            }
+            operation->reserved_bytes = bytes;
+            workspace += bytes;
+        }
+        if (workspace <= budget) break;
+        bool reduced = false;
+        for (auto & operation : operations) {
+            if (operation->workers <= 1) continue;
+            const int previous = operation->workers;
+            if (!operation->build((previous + 1)/2)) {
+                error = "cannot rebuild activation device graph metadata";
+                return LLAMA_ADAPTER_TRAINING_FAILURE_RESOURCE_EXHAUSTED;
+            }
+            fprintf(stderr, "adapter training: recurrent device preflight retry, %d -> %d concurrent groups, complete sequence retained\n",
+                    previous, operation->workers);
+            reduced = true;
+        }
+        if (!reduced) {
+            error = "recurrent activation device workspace exceeds its budget at minimum concurrency";
+            return LLAMA_ADAPTER_TRAINING_FAILURE_RESOURCE_EXHAUSTED;
+        }
+    }
+    for (auto & operation : operations) {
+        // Preserve all derivative views and the original source pointers. The
+        // operation owns snapshot/concurrency settings independently of op_params,
+        // which this wrapper replaces before a possible allocation retry.
+        auto * original = operation->original;
         ggml_tensor * wrapper = ggml_custom_inplace(ctx, original, nullptr, 0,
                 llama_training_device_operation::execute, 1, operation.get());
         original->op = wrapper->op;
         std::memcpy(original->op_params, wrapper->op_params, sizeof(original->op_params));
-        workspace += bytes;
-        metadata += context_size;
-        operations.push_back(std::move(operation));
     }
     return LLAMA_ADAPTER_TRAINING_FAILURE_NONE;
 }
 
 bool llama_training_device::allocate() {
     for (auto & operation : operations) {
-        operation->buffer.reset(ggml_backend_alloc_ctx_tensors(operation->context.get(), operation->backend));
-        if (!operation->buffer) return false;
+        for (;;) {
+            operation->buffer.reset(ggml_backend_alloc_ctx_tensors(operation->context.get(), operation->backend));
+            if (operation->buffer && ggml_backend_buffer_get_size(operation->buffer.get()) <= operation->reserved_bytes) break;
+            operation->buffer.reset();
+            if (operation->workers <= 1) return false;
+            const int previous = operation->workers;
+            if (!operation->build((previous + 1)/2) || operation->required_bytes() > operation->reserved_bytes) return false;
+            fprintf(stderr, "adapter training: recurrent device allocation retry, %d -> %d concurrent groups, complete sequence retained\n",
+                    previous, operation->workers);
+        }
     }
     return true;
 }
