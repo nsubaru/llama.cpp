@@ -1263,6 +1263,47 @@ static void ggml_compute_forward_mul_mat_one_chunk(
     }
 }
 
+// Preserve explicit F32 activation precision when frozen rows have a packed representation.
+// The default inference path still uses its native quantized vector-dot kernels.
+static bool ggml_cpu_mul_mat_f32_input(const struct ggml_tensor * node) {
+    return (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) &&
+        ggml_prec_get_src(node, 1) == GGML_PREC_F32 && node->src[1]->type == GGML_TYPE_F32 &&
+        node->src[0]->type != GGML_TYPE_F32 && ggml_get_type_traits(node->src[0]->type)->to_float != NULL;
+}
+
+static size_t ggml_cpu_mul_mat_f32_row_size(const struct ggml_tensor * node) {
+    return GGML_PAD(node->src[0]->ne[0]*sizeof(float), CACHE_LINE_SIZE);
+}
+
+static void ggml_compute_forward_mul_mat_f32_input(
+        const struct ggml_compute_params * params, struct ggml_tensor * dst) {
+    const struct ggml_tensor * weights = dst->src[0];
+    const struct ggml_tensor * input = dst->src[1];
+    const size_t row_size = ggml_cpu_mul_mat_f32_row_size(dst);
+    GGML_ASSERT(params->wsize >= row_size*params->nth);
+    GGML_ASSERT(weights->nb[0] == ggml_type_size(weights->type) && input->nb[0] == sizeof(float));
+    float * row = (float *) ((char *) params->wdata + row_size*params->ith);
+    const ggml_to_float_t decode = ggml_get_type_traits(weights->type)->to_float;
+    const int64_t r2 = input->ne[2]/weights->ne[2];
+    const int64_t r3 = input->ne[3]/weights->ne[3];
+    // Decode each immutable row once per worker, then reuse it across all input columns.
+    for (int64_t i3 = 0; i3 < input->ne[3]; ++i3) {
+        for (int64_t i2 = 0; i2 < input->ne[2]; ++i2) {
+            for (int64_t i0 = params->ith; i0 < weights->ne[1]; i0 += params->nth) {
+                decode((const char *) weights->data + i0*weights->nb[1] + (i2/r2)*weights->nb[2] +
+                    (i3/r3)*weights->nb[3], row, weights->ne[0]);
+                for (int64_t i1 = 0; i1 < input->ne[1]; ++i1) {
+                    const float * value = (const float *) ((const char *) input->data +
+                        i1*input->nb[1] + i2*input->nb[2] + i3*input->nb[3]);
+                    float * result = (float *) ((char *) dst->data + i0*dst->nb[0] +
+                        i1*dst->nb[1] + i2*dst->nb[2] + i3*dst->nb[3]);
+                    ggml_vec_dot_f32(weights->ne[0], result, 0, row, 0, value, 0, 1);
+                }
+            }
+        }
+    }
+}
+
 void ggml_compute_forward_mul_mat(
         const struct ggml_compute_params * params,
               struct ggml_tensor * dst) {
@@ -1273,6 +1314,11 @@ void ggml_compute_forward_mul_mat(
     const int32_t hint = ggml_get_op_params_i32(dst, 1);
     if (hint == GGML_HINT_SRC0_IS_HADAMARD && !params->use_ref) {
         ggml_compute_forward_fwht(params, dst);
+        return;
+    }
+
+    if (ggml_cpu_mul_mat_f32_input(dst)) {
+        ggml_compute_forward_mul_mat_f32_input(params, dst);
         return;
     }
 
@@ -1579,7 +1625,8 @@ static void ggml_compute_forward_mul_mat_id(
 
     const bool src1_cont = ggml_is_contiguous(src1);
 
-    enum ggml_type    const vec_dot_type    = type_traits_cpu[type].vec_dot_type;
+    const bool f32_input = ggml_cpu_mul_mat_f32_input(dst);
+    enum ggml_type    const vec_dot_type    = f32_input ? GGML_TYPE_F32 : type_traits_cpu[type].vec_dot_type;
     ggml_from_float_t const from_float      = type_traits_cpu[vec_dot_type].from_float;
 
     // we don't support permuted src0 or src1
@@ -1613,7 +1660,9 @@ static void ggml_compute_forward_mul_mat_id(
 
     // Tiled matmul (see tiled.h); per-thread work buffers, 0 bytes when disabled. The
     // reservation is unconditional, the per expert eligibility is decided at dispatch time
-    char * tiled_scratch = incr_ptr_aligned(&wdata_cur, ggml_tiled_wdata_size(nth, dst), 64);
+    char * tiled_scratch = incr_ptr_aligned(&wdata_cur, f32_input ? 0 : ggml_tiled_wdata_size(nth, dst), 64);
+    const size_t f32_row_size = f32_input ? ggml_cpu_mul_mat_f32_row_size(dst) : 0;
+    float * f32_rows = incr_ptr_aligned(&wdata_cur, f32_row_size*nth, 64);
 
     GGML_ASSERT(params->wsize >= (size_t)((char *) wdata_cur - (char *) params->wdata));
 
@@ -1688,6 +1737,22 @@ static void ggml_compute_forward_mul_mat_id(
         const int64_t cne1 = matrix_row_counts[cur_a];
 
         if (cne1 == 0) {
+            continue;
+        }
+
+        if (f32_input) {
+            float * row = (float *) ((char *) f32_rows + ith*f32_row_size);
+            const ggml_to_float_t decode = ggml_get_type_traits(type)->to_float;
+            for (int64_t output_row = ith; output_row < ne01; output_row += nth) {
+                decode((const char *) src0->data + cur_a*nb02 + output_row*nb01, row, ne00);
+                for (int64_t selected = 0; selected < cne1; ++selected) {
+                    const struct mmid_row_mapping mapping = MMID_MATRIX_ROW(cur_a, selected);
+                    const float * value = (const float *) ((const char *) src1->data +
+                        (mapping.i1 % ne11)*nb11 + mapping.i2*nb12);
+                    float * result = (float *) ((char *) dst->data + output_row*nb0 + mapping.i1*nb1 + mapping.i2*nb2);
+                    ggml_vec_dot_f32(ne00, result, 0, row, 0, value, 0, 1);
+                }
+            }
             continue;
         }
 
@@ -2911,6 +2976,10 @@ struct ggml_cplan ggml_graph_plan(
                     } break;
                 case GGML_OP_MUL_MAT:
                     {
+                        if (ggml_cpu_mul_mat_f32_input(node)) {
+                            cur = ggml_cpu_mul_mat_f32_row_size(node)*n_tasks;
+                            break;
+                        }
                         const enum ggml_type vec_dot_type = type_traits_cpu[node->src[0]->type].vec_dot_type;
                         if (node->src[1]->type != vec_dot_type) {
                             cur = ggml_row_size(vec_dot_type, ggml_nelements(node->src[1]));
@@ -2925,7 +2994,8 @@ struct ggml_cplan ggml_graph_plan(
                         const struct ggml_tensor * src0 = node->src[0];
                         const struct ggml_tensor * src1 = node->src[1];
                         const struct ggml_tensor * ids = node->src[2];
-                        const enum ggml_type vec_dot_type = type_traits_cpu[src0->type].vec_dot_type;
+                        const bool f32_input = ggml_cpu_mul_mat_f32_input(node);
+                        const enum ggml_type vec_dot_type = f32_input ? GGML_TYPE_F32 : type_traits_cpu[src0->type].vec_dot_type;
                         const int n_as = src0->ne[2];
                         // src1
                         if (src1->type != vec_dot_type) {
@@ -2939,7 +3009,8 @@ struct ggml_cplan ggml_graph_plan(
                         cur += CACHE_LINE_SIZE*n_as + CACHE_LINE_SIZE;
                         // Workspace for tiled (see tiled.h)
                         cur = GGML_PAD(cur, 64);
-                        cur += ggml_tiled_wdata_size(n_tasks, node);
+                        if (f32_input) cur += ggml_cpu_mul_mat_f32_row_size(node)*n_tasks;
+                        else cur += ggml_tiled_wdata_size(n_tasks, node);
                     } break;
                 case GGML_OP_OUT_PROD:
                     {

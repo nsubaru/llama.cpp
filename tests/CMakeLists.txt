@@ -420,6 +420,7 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
     llama_test(test-training-device LABEL "behavior backend")
 
     llama_build_and_test(test-out-prod.cpp LABEL "behavior backend" LINK ggml)
+    llama_build_and_test(test-training-matmul.cpp LABEL "behavior backend" LINK ggml)
 
     # Needs non-public ggml{,-backend}-impl.h
     llama_build_and_test(test-alloc.cpp  LABEL "behavior backend"  LINK ggml)

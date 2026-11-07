@@ -196,6 +196,15 @@ static llama_adapter_training * training_init_graph_once(llama_model * model, ll
         c.yarn_beta_slow = p.hparams.yarn_beta_slow;
         auto * graph = model->build_graph(p);
         auto * ctx = t->result->get_ctx();
+        // Frozen packed weights are decoded one row at a time. Quantizing activations
+        // would introduce discontinuous round-to-integer decisions whose derivative
+        // does not match the frozen-weight backward graph, and amplifies small device
+        // rounding differences across recurrent/MoE layers.
+        for (auto * tensor = ggml_get_first_tensor(ctx); tensor; tensor = ggml_get_next_tensor(ctx, tensor)) {
+            if (tensor->op == GGML_OP_MUL_MAT || tensor->op == GGML_OP_MUL_MAT_ID) {
+                GGML_ASSERT(ggml_prec_set_src(tensor, GGML_PREC_F32, 1));
+            }
+        }
         ggml_tensor * forward_output;
         if (layer >= 0 && layer < (int) model->hparams.n_layer()) {
             auto * output = t->result->t_training_output;
@@ -874,7 +883,7 @@ size_t llama_adapter_optimizer_save(llama_adapter_optimizer * optimizer, void * 
         ggml_context_ptr ctx(ggml_init({4*optimizer->parameters.size()*ggml_tensor_overhead(), nullptr, true}));
         if (!meta || !ctx) throw std::runtime_error("cannot allocate optimizer checkpoint metadata");
         gguf_set_val_str(meta.get(), "general.type", "adapter_optimizer");
-        gguf_set_val_u32(meta.get(), "optimizer.version", 1);
+        gguf_set_val_u32(meta.get(), "optimizer.version", 2);
         gguf_set_val_str(meta.get(), "general.architecture", llm_arch_name(optimizer->adapter->model->arch));
         gguf_set_val_str(meta.get(), "optimizer.binding.sha256", optimizer->binding.c_str());
         gguf_set_val_f32(meta.get(), "adapter.lora.alpha", optimizer->adapter->alpha);
@@ -930,7 +939,7 @@ bool llama_adapter_optimizer_load(llama_adapter_optimizer * optimizer, const voi
         };
         auto string_equal = [&](const char * name, const char * expected) { return strcmp(gguf_get_val_str(meta.get(), key(name, GGUF_TYPE_STRING)), expected) == 0; };
         auto float_equal = [&](const char * name, float expected) { return gguf_get_val_f32(meta.get(), key(name, GGUF_TYPE_FLOAT32)) == expected; };
-        if (!string_equal("general.type", "adapter_optimizer") || gguf_get_val_u32(meta.get(), key("optimizer.version", GGUF_TYPE_UINT32)) != 1 ||
+        if (!string_equal("general.type", "adapter_optimizer") || gguf_get_val_u32(meta.get(), key("optimizer.version", GGUF_TYPE_UINT32)) != 2 ||
                 !string_equal("general.architecture", llm_arch_name(optimizer->adapter->model->arch)) ||
                 !string_equal("optimizer.binding.sha256", optimizer->binding.c_str()) || !float_equal("adapter.lora.alpha", optimizer->adapter->alpha) ||
                 !float_equal("optimizer.beta1", optimizer->config.beta1) || !float_equal("optimizer.beta2", optimizer->config.beta2) ||

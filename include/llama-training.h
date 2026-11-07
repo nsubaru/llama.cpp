@@ -36,6 +36,7 @@ extern "C" {
     };
 
     // Create a full reference forward/backward graph, retaining all intermediate activations.
+    // Packed frozen weights use bounded row decoding with F32 activations (no activation requantization).
     // Uses zero initial recurrent state and no inference caches.
     // Budget/allocation retries reduce independent recurrent scratch groups, never sequence content.
     // CPU dispatch count is unchanged for other operations; no optimizer work occurs during initialization.
@@ -175,7 +176,8 @@ extern "C" {
     LLAMA_API uint64_t llama_adapter_optimizer_pending_tokens(const struct llama_adapter_optimizer * optimizer);
     LLAMA_API const char * llama_adapter_optimizer_error(const struct llama_adapter_optimizer * optimizer);
 
-    // GGUF checkpoint includes exact F32 adapter values, AdamW moments, pending gradient sums and step/token counters.
+    // Version-two GGUF checkpoint includes exact F32 adapter values, AdamW moments, pending gradient sums and step/token counters.
+    // Earlier quantized-activation objective checkpoints are rejected before changing any state.
     // Caller owns atomic publication, artifact hashing, dataset position and RNG state in the bound job record.
     // Checkpoint buffers must not alias the adapter or optimizer state. Metadata and output storage are outside the state budget.
     // A null or undersized destination is not written. Returns required bytes, or zero on error.

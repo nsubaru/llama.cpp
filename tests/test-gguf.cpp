@@ -2670,8 +2670,15 @@ static std::pair<int, int> test_qwen_training() {
         inference_params.type_k = GGML_TYPE_F32; inference_params.type_v = GGML_TYPE_F32;
         inference_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
         auto inference_loss = [&](llama_adapter_lora * selected_adapter) {
+            // Compare the same frozen-weight/F32-activation objective. Ordinary
+            // inference may quantize activations; its extra rounding is not training.
+            const auto original_precision = model->prec_policy.prec_src1;
+            for (const auto & tensor : model->tensors_by_name) model->prec_policy.prec_src1[tensor.second] = GGML_PREC_F32;
             auto * inference = llama_init_from_model(model, inference_params);
-            if (!inference) return std::numeric_limits<double>::quiet_NaN();
+            if (!inference) {
+                model->prec_policy.prec_src1 = original_precision;
+                return std::numeric_limits<double>::quiet_NaN();
+            }
             float scale = 1;
             bool success = llama_set_adapters_lora(inference, &selected_adapter, 1, &scale) == 0;
             auto batch = llama_batch_init(4, 0, 1);
@@ -2691,9 +2698,10 @@ static std::pair<int, int> test_qwen_training() {
             }
             llama_batch_free(batch);
             llama_free(inference);
+            model->prec_policy.prec_src1 = original_precision;
             return success ? expected_loss/3 : std::numeric_limits<double>::quiet_NaN();
         };
-        check(fabs(inference_loss(adapter) - first_loss) < 2e-5, "loss matches inference with F32 caches");
+        check(fabs(inference_loss(adapter) - first_loss) < 2e-5, "loss matches inference with F32 activations and caches");
         check(!llama_adapter_training_compute(training, tokens, labels, &loss, [](void *) { return true; }, nullptr) &&
             llama_adapter_training_gradient(training, first->name, nullptr, 0) == 0, "cancellation invalidates gradients");
         check(llama_adapter_training_failure_code(training) == LLAMA_ADAPTER_TRAINING_FAILURE_CANCELLED, "cancelled compute is never retryable allocation failure");
@@ -3327,6 +3335,12 @@ static std::pair<int, int> test_qwen_training() {
         memcpy(corrupted.data()+last_offset, &invalid, sizeof(invalid));
         check(!llama_adapter_optimizer_load(resumed, corrupted.data(), corrupted.size()) && save(resumed) == before_restore, "late corrupt payload restore is atomic");
         check(!llama_adapter_optimizer_load(resumed, pending.data(), last_offset) && save(resumed) == before_restore, "truncated checkpoint rejected");
+        gguf_set_val_u32(checkpoint_meta, "optimizer.version", 1);
+        corrupted = pending;
+        gguf_get_meta_data(checkpoint_meta, corrupted.data());
+        check(!llama_adapter_optimizer_load(resumed, corrupted.data(), corrupted.size()) && save(resumed) == before_restore,
+            "checkpoint with quantized-activation objective is rejected atomically");
+        gguf_set_val_u32(checkpoint_meta, "optimizer.version", 2);
         gguf_set_val_str(checkpoint_meta, "optimizer.binding.sha256", "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff");
         corrupted = pending;
         gguf_get_meta_data(checkpoint_meta, corrupted.data());
