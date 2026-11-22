@@ -1520,16 +1520,26 @@ static std::pair<int, int> test_memory_plan() {
         }
         const size_t header = gguf_get_meta_size(meta);
         const size_t length = header + payload;
+        auto fill_weights = [&](uint8_t * mapping) {
+            gguf_get_meta_data(meta, mapping);
+            for (int64_t i = 0; i < gguf_get_n_tensors(meta); ++i) {
+                const auto name = std::string(gguf_get_tensor_name(meta, i));
+                auto * values = reinterpret_cast<float *>(mapping + header + gguf_get_tensor_offset(meta, i));
+                for (size_t j = 0; j < gguf_get_tensor_size(meta, i)/sizeof(float); ++j) {
+                    values[j] = name.find("norm") == std::string::npos ? 0.1f*sinf((float) (j + 17*i)) : 1.0f;
+                }
+            }
+        };
 #if defined(_WIN32)
         auto * mapping = static_cast<uint8_t *>(VirtualAlloc(nullptr, length, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
         if (!mapping) std::abort();
-        gguf_get_meta_data(meta, mapping);
+        fill_weights(mapping);
         DWORD previous = 0;
         if (!VirtualProtect(mapping + header, payload, PAGE_NOACCESS, &previous)) std::abort();
 #else
         auto * mapping = static_cast<uint8_t *>(mmap(nullptr, length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
         if (mapping == MAP_FAILED) std::abort();
-        gguf_get_meta_data(meta, mapping);
+        fill_weights(mapping);
         if (mprotect(mapping + header, payload, PROT_NONE) != 0) std::abort();
 #endif
         auto mp = llama_model_default_params();
@@ -1607,6 +1617,46 @@ static std::pair<int, int> test_memory_plan() {
             llama_free(real_context);
         }
         if (real_model) llama_model_free(real_model);
+        if (experts && ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU)) {
+            mp.n_gpu_layers = 2;
+            auto * gpu_model = llama_model_load_from_expert_views(mapping, length, views.data(), views.size(), mp);
+            auto * baseline = gpu_model ? llama_init_from_model(gpu_model, cp) : nullptr;
+            cp.moe_cache_slots = 2;
+            cp.moe_cache_size = 4*1024*1024;
+            auto * cached = gpu_model ? llama_init_from_model(gpu_model, cp) : nullptr;
+            check(baseline && cached, "GPU contexts with and without expert slots");
+            if (baseline && cached) {
+                auto device_context_bytes = [](llama_context * context) {
+                    size_t bytes = 0;
+                    for (const auto & [buft, breakdown] : llama_get_memory_breakdown(context)) {
+                        if (!ggml_backend_buft_is_host(buft)) bytes += breakdown.context;
+                    }
+                    return bytes;
+                };
+                check(device_context_bytes(cached) > device_context_bytes(baseline),
+                    "bounded expert slots allocated and charged as device context memory");
+                bool close = true;
+                for (llama_token token : {1, 3, 1, 3}) {
+                    const auto batch = llama_batch_get_one(&token, 1);
+                    if (llama_decode(baseline, batch) != 0 || llama_decode(cached, batch) != 0) {
+                        close = false;
+                        break;
+                    }
+                    const auto * a = llama_get_logits(baseline);
+                    const auto * b = llama_get_logits(cached);
+                    for (int i = 0; i < 16; ++i) {
+                        close &= std::isfinite(a[i]) && std::isfinite(b[i]) && fabsf(a[i] - b[i]) < 1e-3f;
+                    }
+                }
+                check(close, "GPU cached logits agree with protected CPU expert inference");
+            }
+            llama_free(cached);
+            llama_free(baseline);
+            llama_model_free(gpu_model);
+            mp.n_gpu_layers = 0;
+            cp.moe_cache_slots = 0;
+            cp.moe_cache_size = 0;
+        }
         ggml_backend_get_buffer_diagnostics(&after);
         check(after.owned_host_bytes == before.owned_host_bytes && after.borrowed_bytes == before.borrowed_bytes,
             "allocation release returns to baseline");
@@ -3395,6 +3445,51 @@ static std::pair<int, int> test_qwen_training() {
         check(export_size && llama_adapter_lora_export_buffer(adapter, exported.data(), export_size) == export_size, "export trained Qwen fixture adapter");
         auto * imported = llama_adapter_lora_init_from_buffer(model, exported.data(), exported.size());
         check(imported && fabs(inference_loss(imported) - loss) < 1e-3, "reimported F16 adapter preserves trained loss");
+        std::map<ggml_backend_buffer_type_t, size_t> merge_bytes;
+        size_t merge_scratch = 0;
+        check(llama_adapter_lora_plan_merge(imported, 1.0f, merge_bytes, merge_scratch) &&
+            !merge_bytes.empty() && merge_scratch != 0, "plan bounded inference projection replacement");
+        check(!llama_adapter_lora_init_merged(adapter, 1.0f) &&
+            !llama_adapter_lora_init_merged(imported, 0.0f), "merge rejects trainable or inactive adapters");
+        auto * merged = llama_adapter_lora_init_merged(imported, 1.0f);
+        check(merged && fabs(inference_loss(merged) - inference_loss(imported)) < 2e-3,
+            "merged F16 projections agree with ordinary inference adapter");
+        if (merged) {
+            auto * context = llama_init_from_model(model, inference_params);
+            float wrong_scale = 0.5f;
+            check(context && llama_set_adapters_lora(context, &merged, 1, &wrong_scale) != 0,
+                "reject scale changes after merge");
+            llama_free(context);
+        }
+        llama_adapter_lora_free(merged);
+
+        auto * cold = llama_init_from_model(model, inference_params);
+        auto * prefix = llama_init_from_model(model, inference_params);
+        auto * restored = llama_init_from_model(model, inference_params);
+        bool same = cold && prefix && restored;
+        if (same) {
+            same = llama_decode(cold, llama_batch_get_one(tokens, 4)) == 0 &&
+                llama_decode(prefix, llama_batch_get_one(tokens, 2)) == 0;
+            const auto size = llama_state_seq_get_size_ext(prefix, 0, LLAMA_STATE_SEQ_FLAGS_NONE);
+            std::vector<uint8_t> state(size);
+            same = same && size != 0 &&
+                llama_state_seq_get_data_ext(prefix, state.data(), size, 0, LLAMA_STATE_SEQ_FLAGS_NONE) == size &&
+                llama_state_seq_set_data_ext(restored, state.data(), size, 0, LLAMA_STATE_SEQ_FLAGS_NONE) == size &&
+                llama_memory_seq_pos_max(llama_get_memory(restored), 0) == 1 &&
+                llama_decode(restored, llama_batch_get_one(tokens + 2, 2)) == 0;
+            if (same) {
+                const auto * a = llama_get_logits(cold);
+                const auto * b = llama_get_logits(restored);
+                for (uint32_t i = 0; i < vocab; ++i) {
+                    same &= std::isfinite(a[i]) && std::isfinite(b[i]) && fabsf(a[i] - b[i]) < 1e-3f;
+                }
+            }
+        }
+        check(same, "full hybrid sequence prefix restores into a fresh context with matching suffix logits");
+        llama_free(restored);
+        llama_free(prefix);
+        llama_free(cold);
+
         auto * evaluation_adapter = llama_adapter_lora_init_training_from_adapter(imported);
         check(evaluation_adapter != nullptr, "copy exported values into CPU F32 evaluation parameters");
         if (evaluation_adapter) {

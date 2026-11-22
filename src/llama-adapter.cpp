@@ -1,5 +1,6 @@
 #include "llama-adapter.h"
 
+#include "llama-ext.h"
 #include "llama-impl.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
@@ -775,6 +776,203 @@ int32_t llama_adapter_meta_val_str_by_index(const llama_adapter_lora * adapter, 
     auto it = adapter->gguf_kv.begin();
     std::advance(it, i);
     return snprintf(buf, buf_size, "%s", it->second.c_str());
+}
+
+namespace {
+
+constexpr size_t merge_max_matrix_elements = 1024*1024;
+constexpr size_t merge_tile_bytes = 1024*1024;
+
+bool merge_projection_supported(const llama_model & model, const ggml_tensor * weight) {
+    if (!weight || !weight->buffer || !ggml_is_contiguous(weight) || ggml_n_dims(weight) != 2 ||
+        weight->ne[0] > 16384 || model.get_w_scale(weight) || model.hdmd.rot.count(weight) ||
+        model.hdmd.inv.count(weight)) {
+        return false;
+    }
+
+    // These projections always use build_lora_mm in the Qwen3-Next inference graph.
+    if (model.arch != LLM_ARCH_QWEN3NEXT) {
+        return false;
+    }
+    for (const auto & layer : model.layers) {
+        if (weight == layer.wo || weight == layer.ssm_out || weight == layer.ffn_gate_shexp ||
+            weight == layer.ffn_up_shexp || weight == layer.ffn_down_shexp) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void merge_row_to_float(const ggml_tensor * tensor, const void * source, float * target) {
+    if (tensor->type == GGML_TYPE_F32) {
+        memcpy(target, source, ggml_row_size(tensor->type, tensor->ne[0]));
+    } else {
+        ggml_get_type_traits(tensor->type)->to_float(source, target, tensor->ne[0]);
+    }
+}
+
+std::vector<float> merge_read_matrix(const ggml_tensor * tensor) {
+    std::vector<uint8_t> packed(ggml_nbytes(tensor));
+    ggml_backend_tensor_get(tensor, packed.data(), 0, packed.size());
+    std::vector<float> result(ggml_nelements(tensor));
+    for (int64_t row = 0; row < tensor->ne[1]; ++row) {
+        merge_row_to_float(tensor, packed.data() + row*tensor->nb[1], result.data() + row*tensor->ne[0]);
+    }
+    return result;
+}
+
+bool merge_readable_tensor(const ggml_tensor * tensor) {
+    if (!tensor || !tensor->data || !tensor->buffer || !ggml_is_contiguous(tensor)) {
+        return false;
+    }
+    const auto buft = ggml_backend_buffer_get_type(tensor->buffer);
+    const auto device = ggml_backend_buft_get_device(buft);
+    const bool raw = buft == ggml_backend_cpu_buffer_type() ||
+        strcmp(ggml_backend_buft_name(buft), "CPU_Mapped") == 0 ||
+        (device && (buft == ggml_backend_dev_buffer_type(device) || buft == ggml_backend_dev_host_buffer_type(device)));
+    return raw && (tensor->type == GGML_TYPE_F32 || ggml_get_type_traits(tensor->type)->to_float != nullptr);
+}
+
+struct merge_projection {
+    const ggml_tensor * base;
+    const llama_adapter_lora_weight * factors;
+    ggml_backend_buffer_type_t buft;
+};
+
+std::vector<merge_projection> merge_projections(const llama_adapter_lora * adapter, float scale) {
+    if (!adapter || !adapter->model || !std::isfinite(scale) || scale == 0.0f ||
+        !adapter->alora_invocation_tokens.empty() || adapter->ab_map.empty()) {
+        throw std::runtime_error("an ordinary inference adapter with finite nonzero scale is required");
+    }
+
+    std::vector<merge_projection> projections;
+    const auto & model = *adapter->model;
+    projections.reserve(adapter->ab_map.size());
+    for (const auto & [name, factors] : adapter->ab_map) {
+        const auto * weight = model.get_tensor(name.c_str());
+        const auto * a = factors.a;
+        const auto * b = factors.b;
+        if (!merge_projection_supported(model, weight) || !merge_readable_tensor(weight) ||
+            !merge_readable_tensor(a) || !merge_readable_tensor(b) ||
+            ggml_n_dims(a) > 2 || ggml_n_dims(b) > 2 || a->ne[0] != weight->ne[0] ||
+            b->ne[1] != weight->ne[1] || a->ne[1] != b->ne[0] ||
+            ggml_nelements(a) > merge_max_matrix_elements || ggml_nelements(b) > merge_max_matrix_elements ||
+            (a->flags & GGML_TENSOR_FLAG_PARAM) || (b->flags & GGML_TENSOR_FLAG_PARAM) ||
+            !std::isfinite(factors.get_scale(adapter->alpha, scale))) {
+            throw std::runtime_error("unsupported inference projection for merge: " + name);
+        }
+
+        // Also reject model-specific scales that a graph can pass explicitly to build_lora_mm.
+        for (const auto & layer : model.layers) {
+            if ((weight == layer.wo             && layer.wo_s)             ||
+                (weight == layer.ssm_out        && layer.ssm_out_s)        ||
+                (weight == layer.ffn_gate_shexp && layer.ffn_gate_shexp_s) ||
+                (weight == layer.ffn_up_shexp   && layer.ffn_up_shexp_s)   ||
+                (weight == layer.ffn_down_shexp && layer.ffn_down_shexp_s)) {
+                throw std::runtime_error("weight scaling is unsupported for merge: " + name);
+            }
+        }
+
+        const auto buft = ggml_backend_buffer_get_type(weight->buffer);
+        auto destination = ggml_backend_buft_is_host(buft) ? ggml_backend_cpu_buffer_type() : buft;
+        projections.push_back({weight, &factors, destination});
+    }
+    return projections;
+}
+
+void merge_build_projection(const merge_projection & projection, float scale, ggml_tensor * target) {
+    const auto * weight = projection.base;
+    const auto a = merge_read_matrix(projection.factors->a);
+    const auto b = merge_read_matrix(projection.factors->b);
+    const size_t cols = weight->ne[0];
+    const size_t rows = weight->ne[1];
+    const size_t rank = projection.factors->a->ne[1];
+    const size_t tile_rows = std::max<size_t>(1, merge_tile_bytes/std::max(weight->nb[1], target->nb[1]));
+    std::vector<uint8_t> base_tile(tile_rows*weight->nb[1]);
+    std::vector<ggml_fp16_t> merged_tile(tile_rows*cols);
+    std::vector<float> row_values(cols);
+    for (size_t first = 0; first < rows; first += tile_rows) {
+        const size_t count = std::min(tile_rows, rows - first);
+        ggml_backend_tensor_get(weight, base_tile.data(), first*weight->nb[1], count*weight->nb[1]);
+        for (size_t row = 0; row < count; ++row) {
+            merge_row_to_float(weight, base_tile.data() + row*weight->nb[1], row_values.data());
+            const float * b_row = b.data() + (first + row)*rank;
+            for (size_t k = 0; k < rank; ++k) {
+                const float factor = scale*b_row[k];
+                const float * a_row = a.data() + k*cols;
+                for (size_t col = 0; col < cols; ++col) {
+                    row_values[col] += factor*a_row[col];
+                }
+            }
+            for (float value : row_values) {
+                if (!std::isfinite(value) || std::fabs(value) > 65504.0f) {
+                    throw std::runtime_error("merged projection is not representable as finite F16");
+                }
+            }
+            ggml_fp32_to_fp16_row(row_values.data(), merged_tile.data() + row*cols, cols);
+        }
+        ggml_backend_tensor_set(target, merged_tile.data(), first*target->nb[1], count*target->nb[1]);
+    }
+}
+
+} // namespace
+
+bool llama_adapter_lora_plan_merge(const llama_adapter_lora * adapter, float scale,
+        std::map<ggml_backend_buffer_type_t, size_t> & bytes, size_t & host_scratch) {
+    try {
+        std::map<ggml_backend_buffer_type_t, size_t> planned;
+        const auto projections = merge_projections(adapter, scale);
+        ggml_context_ptr ctx(ggml_init({ggml_tensor_overhead(), nullptr, true}));
+        if (!ctx) {
+            return false;
+        }
+        for (const auto & projection : projections) {
+            ggml_reset(ctx.get());
+            auto * target = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F16, projection.base->ne[0], projection.base->ne[1]);
+            const auto size = ggml_backend_buft_get_alloc_size_n(projection.buft, &target, 1);
+            auto & total = planned[projection.buft];
+            if (size == 0 || size > SIZE_MAX - total) {
+                return false;
+            }
+            total += size;
+        }
+        host_scratch = 3*merge_max_matrix_elements*sizeof(float) + 2*merge_tile_bytes + 1024*1024;
+        bytes = std::move(planned);
+        return true;
+    } catch (const std::exception & error) {
+        LLAMA_LOG_WARN("%s: %s\n", __func__, error.what());
+        return false;
+    }
+}
+
+llama_adapter_lora * llama_adapter_lora_init_merged(const llama_adapter_lora * adapter, float scale) {
+    try {
+        const auto projections = merge_projections(adapter, scale);
+        auto merged = std::make_unique<llama_adapter_lora>(nullptr);
+        merged->merged_base = adapter->model;
+        merged->merged_scale = scale;
+        for (const auto & projection : projections) {
+            ggml_context_ptr ctx(ggml_init({ggml_tensor_overhead(), nullptr, true}));
+            if (!ctx) {
+                throw std::bad_alloc();
+            }
+            auto * target = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F16, projection.base->ne[0], projection.base->ne[1]);
+            ggml_set_name(target, projection.base->name);
+            ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), projection.buft));
+            if (!buffer) {
+                throw std::bad_alloc();
+            }
+            ggml_backend_buffer_set_usage(buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            merge_build_projection(projection, projection.factors->get_scale(adapter->alpha, scale), target);
+            merged->ctxs.push_back(std::move(ctx));
+            merged->bufs.push_back(std::move(buffer));
+            merged->merged_weights.emplace(projection.base, target);
+        }
+        return merged.release();
+    } catch (const std::exception & error) {
+        LLAMA_LOG_WARN("%s: %s\n", __func__, error.what());
+        return nullptr;
+    }
 }
 
 void llama_adapter_lora_free(llama_adapter_lora * adapter) {

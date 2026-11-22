@@ -66,6 +66,11 @@ struct llama_adapter_lora {
     // map tensor name to lora_a_b
     std::unordered_map<std::string, llama_adapter_lora_weight> ab_map;
 
+    // A merged variant owns replacement projections, never the original weights.
+    std::unordered_map<const ggml_tensor *, ggml_tensor *> merged_weights;
+    const llama_model * merged_base = nullptr;
+    float merged_scale = 0.0f;
+
     std::vector<ggml_context_ptr> ctxs;
     std::vector<ggml_backend_buffer_ptr> bufs;
 

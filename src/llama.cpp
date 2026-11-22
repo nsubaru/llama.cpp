@@ -769,12 +769,6 @@ int32_t llama_memory_plan_from_buffer_view(const void * data, size_t size,
     }
 }
 
-// deprecated
-struct llama_model * llama_load_model_from_file(
-        const char * path_model,
-        struct llama_model_params params) {
-    return llama_model_load_from_file(path_model, params);
-}
 
 struct llama_model * llama_model_load_from_file(
         const char * path_model,

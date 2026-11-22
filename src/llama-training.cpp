@@ -168,8 +168,8 @@ static llama_adapter_training * training_init_graph_once(llama_model * model, ll
         for (uint32_t i = 0; i < params.n_tokens; ++i) t->positions[i] = i;
         t->result.reset(new llm_graph_result(max_nodes, true));
         auto & p = t->graph_params;
-        p.arch = model->arch;
-        p.hparams = model->hparams;
+        p.model = model;
+        const auto & hparams = model->hparams;
         p.gtype = LLM_GRAPH_TYPE_ADAPTER_TRAINING;
         p.training_layer = layer;
         p.training_layer_part = layer_part;
@@ -188,12 +188,12 @@ static llama_adapter_training * training_init_graph_once(llama_model * model, ll
         c.n_seq_max = 1;
         c.causal_attn = true;
         c.pooling_type = LLAMA_POOLING_TYPE_NONE;
-        c.rope_freq_base = p.hparams.rope_freq_base_train;
-        c.rope_freq_scale = p.hparams.rope_scaling_type_train == LLAMA_ROPE_SCALING_TYPE_NONE ? 1.0f : p.hparams.rope_freq_scale_train;
-        c.n_ctx_orig_yarn = p.hparams.n_ctx_orig_yarn ? p.hparams.n_ctx_orig_yarn : p.hparams.n_ctx_train;
+        c.rope_freq_base = hparams.rope_freq_base_train;
+        c.rope_freq_scale = hparams.rope_scaling_type_train == LLAMA_ROPE_SCALING_TYPE_NONE ? 1.0f : hparams.rope_freq_scale_train;
+        c.n_ctx_orig_yarn = hparams.n_ctx_orig_yarn ? hparams.n_ctx_orig_yarn : hparams.n_ctx_train;
         c.yarn_attn_factor = 1.0f;
-        c.yarn_beta_fast = p.hparams.yarn_beta_fast;
-        c.yarn_beta_slow = p.hparams.yarn_beta_slow;
+        c.yarn_beta_fast = hparams.yarn_beta_fast;
+        c.yarn_beta_slow = hparams.yarn_beta_slow;
         auto * graph = model->build_graph(p);
         auto * ctx = t->result->get_ctx();
         // Frozen packed weights are decoded one row at a time. Quantizing activations
