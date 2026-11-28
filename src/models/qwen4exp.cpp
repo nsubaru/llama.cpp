@@ -205,12 +205,22 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
 
         // the converter pads the table; a model synthesised from metadata has no tensor to ask
         const std::string ple_name = tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight").str();
+        const int64_t * shape = nullptr;
         if (const auto * ple_w = ml.get_weight(ple_name.c_str())) {
-            if (ple_w->tensor->ne[1] < ple_rows) {
-                throw std::runtime_error(format("%s has %" PRId64 " rows, too few for the PLE head ranges (%" PRId64 ")",
-                                                ple_name.c_str(), ple_w->tensor->ne[1], ple_rows));
+            shape = ple_w->tensor->ne;
+        } else if (ml.metadata) {
+            // Borrowed GGUF buffers have tensor metadata without a file weight entry.
+            const int64_t tid = gguf_find_tensor(ml.metadata, ple_name.c_str());
+            if (tid >= 0) {
+                shape = gguf_get_tensor_ne(ml.metadata, tid);
             }
-            ple_rows = ple_w->tensor->ne[1];
+        }
+        if (shape) {
+            if (shape[0] != hparams.ple_head_dim || shape[1] < ple_rows || shape[2] != 1 || shape[3] != 1) {
+                throw std::runtime_error(format("invalid %s dimensions: expected %" PRId64 " columns and at least %" PRId64 " rows",
+                                                ple_name.c_str(), (int64_t) hparams.ple_head_dim, ple_rows));
+            }
+            ple_rows = shape[1];
         }
 
         per_layer_tok_embd = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight"),
