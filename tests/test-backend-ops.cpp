@@ -7028,7 +7028,8 @@ struct test_mul_mat_id : public test_case {
 
         ggml_tensor * b = ggml_new_tensor_3d(ctx, type_b, k, this->b ? 1 : n_used, n);
         ggml_set_name(b, "b");
-        if (type_a == GGML_TYPE_F32 && type_b == GGML_TYPE_F32) {
+        // An infinite scale is a forward test for skipped routes, with no finite gradient.
+        if (type_a == GGML_TYPE_F32 && type_b == GGML_TYPE_F32 && scale_gran != 3) {
             ggml_set_param(b);
         }
 
