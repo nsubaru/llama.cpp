@@ -785,7 +785,8 @@ constexpr size_t merge_tile_bytes = 1024*1024;
 
 bool merge_projection_supported(const llama_model & model, const ggml_tensor * weight) {
     if (!weight || !weight->buffer || !ggml_is_contiguous(weight) || ggml_n_dims(weight) != 2 ||
-        weight->ne[0] > 16384 || model.get_w_scale(weight) || model.hdmd.rot.count(weight) ||
+        weight->ne[0] > 16384 || model.w_scales.get(weight) || model.w_scales.get_input(weight) ||
+        model.hdmd.rot.count(weight) ||
         model.hdmd.inv.count(weight)) {
         return false;
     }
@@ -860,17 +861,6 @@ std::vector<merge_projection> merge_projections(const llama_adapter_lora * adapt
             (a->flags & GGML_TENSOR_FLAG_PARAM) || (b->flags & GGML_TENSOR_FLAG_PARAM) ||
             !std::isfinite(factors.get_scale(adapter->alpha, scale))) {
             throw std::runtime_error("unsupported inference projection for merge: " + name);
-        }
-
-        // Also reject model-specific scales that a graph can pass explicitly to build_lora_mm.
-        for (const auto & layer : model.layers) {
-            if ((weight == layer.wo             && layer.wo_s)             ||
-                (weight == layer.ssm_out        && layer.ssm_out_s)        ||
-                (weight == layer.ffn_gate_shexp && layer.ffn_gate_shexp_s) ||
-                (weight == layer.ffn_up_shexp   && layer.ffn_up_shexp_s)   ||
-                (weight == layer.ffn_down_shexp && layer.ffn_down_shexp_s)) {
-                throw std::runtime_error("weight scaling is unsupported for merge: " + name);
-            }
         }
 
         const auto buft = ggml_backend_buffer_get_type(weight->buffer);

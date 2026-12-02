@@ -90,6 +90,7 @@ struct llama_context {
     float * get_embeddings();
     float * get_embeddings_ith(int32_t i);
     float * get_embeddings_seq(llama_seq_id seq_id);
+    float * get_embeddings_span(int32_t span);
 
     float * get_embeddings_nextn();
     float * get_embeddings_nextn_ith(int32_t i);
@@ -215,6 +216,9 @@ struct llama_context {
     void perf_reset();
 
     llama_memory_breakdown memory_breakdown() const;
+    llama_memory_breakdown moe_cache_memory() const;
+    llama_moe_cache_stats moe_cache_stats() const;
+    void drop_moe_cache();
 
     //
     // training
@@ -253,6 +257,9 @@ private:
     uint32_t output_reserve(int32_t n_outputs);
 
     void output_reorder();
+
+    // copy t_embd_span rows to embd_span, see llama_ubatch_get_spans()
+    void output_embd_spans(const llama_ubatch & ubatch, ggml_tensor * t_embd_span);
 
     // map the output row index `i` to batch index
     int64_t output_resolve_row(int32_t i) const;
@@ -390,6 +397,9 @@ private:
     // sequence embeddings output (map of [n_embd] vectors)
     // populated only when pooling_type != LLAMA_POOLING_TYPE_NONE
     std::map<llama_seq_id, std::vector<float>> embd_seq;
+
+    // span embeddings output, see llama_get_embeddings_pool_span()
+    std::map<int32_t, std::vector<float>> embd_span;
 
     // reuse the batch_allocr to avoid unnecessary memory allocations
     std::unique_ptr<llama_batch_allocr> balloc;

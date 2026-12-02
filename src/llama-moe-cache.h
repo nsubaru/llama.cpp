@@ -10,6 +10,8 @@ struct llama_model;
 struct llm_graph_context;
 
 // the experts of a MoE layer, as llm_graph_context::build_moe_ffn passes them to the MoE cache
+struct llama_moe_cache_stats;
+
 struct llama_moe_cache_layer {
     int32_t       il;
     ggml_tensor * up_exps;
@@ -29,6 +31,12 @@ struct llama_moe_cache_lookup {
 // builds the experts selected by mm_ids up to the down projection, from the MoE cache if cached: [n_embd, n_expert_used, n_tokens]
 // cur is the expert input and ids are the selected experts, for the biases and scales (see llm_graph_context::build_moe_ffn)
 using llama_moe_cache_build_experts_t = ggml_tensor * (*)(ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached, void * user_data);
+
+enum llama_moe_cache_scale {
+    LLAMA_MOE_CACHE_SCALE_WEIGHT,
+    LLAMA_MOE_CACHE_SCALE_INPUT,
+    LLAMA_MOE_CACHE_SCALE_COUNT,
+};
 
 // keeps recently and repeatedly used experts of host-resident MoE layers in a device buffer
 // each layer has a slot map in host memory: when the scheduler copies it to the device, the copy callback uploads the missing experts
@@ -53,6 +61,9 @@ public:
     ggml_tensor * build_experts(const llm_graph_context & g, const llama_moe_cache_lookup & lookup,
             ggml_tensor * cur, ggml_tensor * selected_experts, llama_moe_cache_build_experts_t build, void * user_data) const;
 
+    // weight or input scales of w on the cache device: in cache-slot order, or a copy of the per-tensor scale
+    ggml_tensor * get_scales(const ggml_tensor * w, llama_moe_cache_scale kind) const;
+
     // ggml_backend_sched copy callback, returns false if src is not a slot map
     bool copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph);
 
@@ -61,6 +72,7 @@ public:
     int64_t copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last);
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
+    llama_moe_cache_stats get_stats() const;
 
 private:
     struct impl;
