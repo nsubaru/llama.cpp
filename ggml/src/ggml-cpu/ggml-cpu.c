@@ -486,6 +486,23 @@ typedef pthread_mutex_t    ggml_mutex_t;
 
 #endif
 
+struct ggml_moe_expert_queue {
+    atomic_int GGML_CACHE_ALIGN next;
+    int experts;
+};
+
+static atomic_bool moe_expert_groups_requested;
+static atomic_int moe_expert_group_jobs[2];
+
+void ggml_cpu_set_moe_expert_groups(bool enabled) {
+    atomic_store_explicit(&moe_expert_groups_requested, enabled, memory_order_relaxed);
+}
+
+uint32_t ggml_cpu_moe_expert_group_jobs(int group) {
+    GGML_ASSERT(group >= 0 && group < 2);
+    return (uint32_t) atomic_load_explicit(&moe_expert_group_jobs[group], memory_order_relaxed);
+}
+
 // Threadpool def
 struct ggml_threadpool {
     ggml_mutex_t mutex;       // mutex for cond.var
@@ -512,6 +529,10 @@ struct ggml_threadpool {
     ggml_threadpool_worker_callback worker_callback;
     void * worker_callback_user_data;
 
+    int moe_group_workers[2];
+    struct ggml_moe_expert_queue moe_queues[2];
+    bool moe_expert_groups;
+
     enum ggml_status ec;
 };
 
@@ -525,7 +546,14 @@ struct ggml_compute_state {
     bool cpumask[GGML_MAX_N_THREADS];
     struct ggml_threadpool * threadpool;
     int ith;
+    int moe_group;
+    int moe_group_worker;
 };
+
+void ggml_threadpool_refresh_moe_expert_groups(struct ggml_threadpool * threadpool) {
+    threadpool->moe_expert_groups = threadpool->moe_group_workers[0] && threadpool->moe_group_workers[1] &&
+        atomic_load_explicit(&moe_expert_groups_requested, memory_order_relaxed);
+}
 
 // Helpers for polling loops
 #if defined(__aarch64__) && ( defined(__clang__) || defined(__GNUC__) )
@@ -1738,6 +1766,65 @@ static void ggml_compute_forward_mul_mat_id_scale(
     }
 }
 
+enum { GGML_MOE_EXPERT_CHUNK_ROWS = 128 };
+
+static void ggml_moe_expert_queues_init(
+        struct ggml_threadpool * threadpool, int * experts, int n_experts, const int64_t * row_counts) {
+    int64_t load[2] = { 0, 0 };
+    for (int group = 0; group < 2; ++group) {
+        threadpool->moe_queues[group].experts = 0;
+        atomic_store_explicit(&threadpool->moe_queues[group].next, threadpool->moe_group_workers[group], memory_order_relaxed);
+    }
+    for (int expert = 0; expert < n_experts; ++expert) {
+        if (row_counts[expert] == 0) {
+            continue;
+        }
+        const int group = load[0]*threadpool->moe_group_workers[1] <= load[1]*threadpool->moe_group_workers[0] ? 0 : 1;
+        const int index = threadpool->moe_queues[group].experts++;
+        experts[group == 0 ? index : n_experts - 1 - index] = expert;
+        load[group] += row_counts[expert];
+    }
+}
+
+static void ggml_compute_forward_mul_mat_id_grouped(
+        const struct ggml_compute_params * params,
+        struct ggml_tensor * dst,
+        const int * experts,
+        const int64_t * row_counts,
+        const struct mmid_row_mapping * matrix_rows,
+        size_t row_size,
+        bool src1_cont,
+        const void * wdata) {
+    struct ggml_threadpool * threadpool = params->threadpool;
+    const struct ggml_compute_state * worker = &threadpool->workers[params->ith];
+    const int worker_group = worker->moe_group;
+    const struct ggml_tensor * src0 = dst->src[0];
+    const int n_chunks = (int) ((src0->ne[1] + GGML_MOE_EXPERT_CHUNK_ROWS - 1) / GGML_MOE_EXPERT_CHUNK_ROWS);
+    int completed = 0;
+    // Drain the local queue first. Stealing a chunk lets the other domain finish the tail.
+    for (int pass = 0; pass < 2; ++pass) {
+        const int group = worker_group ^ pass;
+        struct ggml_moe_expert_queue * queue = &threadpool->moe_queues[group];
+        const int end = queue->experts*n_chunks;
+        // Reserve each local worker its first chunk. Only queued chunks can be stolen.
+        const int first = pass == 0 ? worker->moe_group_worker :
+            atomic_fetch_add_explicit(&queue->next, 1, memory_order_relaxed);
+        for (int job = first;
+                 job < end; job = atomic_fetch_add_explicit(&queue->next, 1, memory_order_relaxed)) {
+            const int index = job/n_chunks;
+            const int expert = experts[group == 0 ? index : src0->ne[2] - 1 - index];
+            const int64_t start = (int64_t) (job % n_chunks)*GGML_MOE_EXPERT_CHUNK_ROWS;
+            ggml_compute_forward_mul_mat_id_one_chunk(dst, src0, dst->src[1], dst->src[2], expert,
+                start, MIN(start + GGML_MOE_EXPERT_CHUNK_ROWS, src0->ne[1]), 0, row_counts[expert],
+                (const char *) src0->data + expert*src0->nb[2], matrix_rows, row_size, src1_cont, wdata);
+            ++completed;
+        }
+    }
+    if (completed) {
+        atomic_fetch_add_explicit(&moe_expert_group_jobs[worker_group], completed, memory_order_relaxed);
+    }
+}
+
 static void ggml_compute_forward_mul_mat_id(
         const struct ggml_compute_params * params,
               struct ggml_tensor * dst) {
@@ -1859,13 +1946,31 @@ static void ggml_compute_forward_mul_mat_id(
         }
     }
 
-    // reset current_chunk
-    for (int cur_a = ith; cur_a < n_as; cur_a += nth) {
-        atomic_int * current_chunk_ctr = (atomic_int *)(atomic_current_chunk + cur_a);
-        *current_chunk_ctr = nth;
+    // Queue both CPU-resident experts and CPU-served cache misses. Keep the tiled kernel for prefill.
+    const bool grouped = params->threadpool->moe_expert_groups && nth == params->threadpool->n_threads &&
+        ids->ne[1] < 8 && !f32_input && !params->use_ref &&
+        n_as > 0 && ne01 > 0 && ne01 <= (int64_t) ((INT_MAX - nth) / n_as)*GGML_MOE_EXPERT_CHUNK_ROWS &&
+        !ggml_tiled_matmul_forced();
+    if (grouped) {
+        if (ith == 0) {
+            // The queued expert list fits in the unused per-expert chunk counter storage.
+            ggml_moe_expert_queues_init(params->threadpool, (int *) atomic_current_chunk, n_as, matrix_row_counts);
+        }
+    } else {
+        for (int cur_a = ith; cur_a < n_as; cur_a += nth) {
+            atomic_int * current_chunk_ctr = (atomic_int *)(atomic_current_chunk + cur_a);
+            *current_chunk_ctr = nth;
+        }
     }
 
     ggml_barrier(params->threadpool);
+
+    if (grouped) {
+        ggml_compute_forward_mul_mat_id_grouped(params, dst, (const int *) atomic_current_chunk, matrix_row_counts,
+            matrix_rows, ggml_row_size(vec_dot_type, ne10), src1_cont, src1->type == vec_dot_type ? src1->data : params->wdata);
+        ggml_compute_forward_mul_mat_id_scale(params, dst);
+        return;
+    }
 
     for (int cur_a = 0; cur_a < n_as; ++cur_a) {
         const int64_t cne1 = matrix_row_counts[cur_a];
@@ -3555,6 +3660,75 @@ static void ggml_graph_compute_kickoff(struct ggml_threadpool * threadpool, int 
 
 #endif // GGML_USE_OPENMP
 
+static void ggml_threadpool_init_moe_groups(struct ggml_threadpool * threadpool, bool strict) {
+#ifdef _WIN32
+    if (!strict || threadpool->n_threads < 2) {
+        return;
+    }
+
+    DWORD size = 0;
+    GetLogicalProcessorInformationEx(RelationCache, NULL, &size);
+    if (size == 0) {
+        return;
+    }
+    uint8_t * const topology = malloc(size);
+    if (topology == NULL) {
+        return;
+    }
+
+    uint64_t worker_masks[GGML_MAX_N_THREADS] = { 0 };
+    uint64_t selected = 0;
+    for (int worker = 0; worker < threadpool->n_threads; ++worker) {
+        for (int cpu = 0; cpu < 64; ++cpu) {
+            if (threadpool->workers[worker].cpumask[cpu]) {
+                worker_masks[worker] |= UINT64_C(1) << cpu;
+            }
+        }
+        selected |= worker_masks[worker];
+    }
+
+    uint64_t domains[2] = { 0, 0 };
+    int count = 0;
+    if (GetLogicalProcessorInformationEx(RelationCache, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) topology, &size)) {
+        for (DWORD offset = 0; offset < size;) {
+            const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX * info = (const void *) (topology + offset);
+            if (info->Cache.Level == 3 && info->Cache.GroupMask.Group == 0 && (info->Cache.GroupMask.Mask & selected)) {
+                if (count == 2) {
+                    ++count;
+                    break;
+                }
+                domains[count++] = info->Cache.GroupMask.Mask & selected;
+            }
+            offset += info->Size;
+        }
+    }
+    free(topology);
+    if (count != 2 || (domains[0] | domains[1]) != selected || (domains[0] & domains[1])) {
+        return;
+    }
+
+    if ((domains[0] & (~domains[0] + 1)) > (domains[1] & (~domains[1] + 1))) {
+        const uint64_t first = domains[0];
+        domains[0] = domains[1];
+        domains[1] = first;
+    }
+    for (int worker = 0; worker < threadpool->n_threads; ++worker) {
+        const uint64_t mask = worker_masks[worker];
+        if (mask == 0 || (mask & (mask - 1))) {
+            threadpool->moe_group_workers[0] = 0;
+            threadpool->moe_group_workers[1] = 0;
+            return;
+        }
+        const int group = (mask & domains[1]) != 0;
+        threadpool->workers[worker].moe_group = group;
+        threadpool->workers[worker].moe_group_worker = threadpool->moe_group_workers[group]++;
+    }
+#else
+    GGML_UNUSED(threadpool);
+    GGML_UNUSED(strict);
+#endif
+}
+
 static struct ggml_threadpool * ggml_threadpool_new_impl(
     struct ggml_threadpool_params * tpp,
                struct ggml_cgraph * cgraph,
@@ -3578,6 +3752,9 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
         threadpool->prio             = tpp->prio;
         threadpool->worker_callback = tpp->worker_callback;
         threadpool->worker_callback_user_data = tpp->worker_callback_user_data;
+        threadpool->moe_group_workers[0] = 0;
+        threadpool->moe_group_workers[1] = 0;
+        threadpool->moe_expert_groups = false;
         threadpool->ec               = GGML_STATUS_SUCCESS;
     }
 
@@ -3627,6 +3804,7 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
     }
 #endif // GGML_USE_OPENMP
 
+    ggml_threadpool_init_moe_groups(threadpool, tpp->strict_cpu);
     return threadpool;
 }
 

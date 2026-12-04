@@ -2007,6 +2007,10 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
             w_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_WEIGHT) : w_s) : nullptr,
             x_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_INPUT)  : x_s) : nullptr);
 
+    if (slots != nullptr && !cached) {
+        res->flags |= GGML_TENSOR_FLAG_MOE_CPU_MISS;
+    }
+
     if (w->type == GGML_TYPE_NVFP4) {
         ggml_prec_set_acc(res, GGML_PREC_BF16);
     }

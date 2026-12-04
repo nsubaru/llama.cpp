@@ -3292,6 +3292,13 @@ ggml_status llama_context::graph_compute(
         if (set_threadpool_fn) {
             set_threadpool_fn(backend_cpu, tp);
         }
+        if (tp != nullptr) {
+            auto * refresh = (decltype(ggml_threadpool_refresh_moe_expert_groups) *)
+                ggml_backend_reg_get_proc_address(reg, "ggml_threadpool_refresh_moe_expert_groups");
+            if (refresh) {
+                refresh(tp);
+            }
+        }
         pause_fn = (decltype(ggml_threadpool_pause) *) ggml_backend_reg_get_proc_address(reg, "ggml_threadpool_pause");
     }
 
@@ -3301,6 +3308,9 @@ ggml_status llama_context::graph_compute(
     }
 
     copy_experts.reset();
+    if (moe_cache) {
+        moe_cache->refresh_admission_policy();
+    }
 
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
     if (status != GGML_STATUS_SUCCESS) {
@@ -5385,6 +5395,10 @@ llama_moe_cache_stats llama_context::moe_cache_stats() const {
     return moe_cache ? moe_cache->get_stats() : llama_moe_cache_stats{};
 }
 
+uint64_t llama_context::moe_cache_adaptive_bypasses() const {
+    return moe_cache ? moe_cache->get_adaptive_bypasses() : 0;
+}
+
 void llama_context::drop_moe_cache() {
     if (!moe_cache) {
         return;
@@ -5412,6 +5426,10 @@ llama_memory_breakdown llama_get_moe_cache_memory(const struct llama_context * c
 
 llama_moe_cache_stats llama_get_moe_cache_stats(const struct llama_context * ctx) {
     return ctx->moe_cache_stats();
+}
+
+uint64_t llama_get_moe_cache_adaptive_bypasses(const struct llama_context * ctx) {
+    return ctx->moe_cache_adaptive_bypasses();
 }
 
 bool llama_drop_moe_cache(struct llama_context * ctx) {

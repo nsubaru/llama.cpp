@@ -9,6 +9,7 @@ extern "C" {
 
 // Amount of wdata to reserve for tiled workspaces
 size_t ggml_tiled_wdata_size(int n_tasks, struct ggml_tensor * dst);
+bool ggml_tiled_matmul_forced(void);
 
 // tiled K-quant matmul; returns true if the op was computed here,
 // false to fall through to the stock path

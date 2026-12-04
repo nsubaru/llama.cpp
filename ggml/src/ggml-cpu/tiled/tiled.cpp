@@ -581,7 +581,7 @@ static bool ggml_tiled_matmul_enabled(void) {
 }
 
 // GGML_CPU_TILED_MM_FORCE: test/bench only, take the tiled path even when unprofitable
-static bool ggml_tiled_matmul_forced(void) {
+bool ggml_tiled_matmul_forced(void) {
     static bool forced = false;
     static std::once_flag flag;
     std::call_once(flag, []() {

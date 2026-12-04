@@ -61,6 +61,12 @@ extern "C" {
     GGML_BACKEND_API void                          ggml_threadpool_pause         (struct ggml_threadpool * threadpool);
     GGML_BACKEND_API void                          ggml_threadpool_resume        (struct ggml_threadpool * threadpool);
 
+    // Opt in to scheduling CPU expert misses across two pinned last-level-cache domains.
+    GGML_BACKEND_API void     ggml_cpu_set_moe_expert_groups(bool enabled);
+    GGML_BACKEND_API uint32_t ggml_cpu_moe_expert_group_jobs(int group);
+    // Snapshot the requested setting before submitting a graph to this pool.
+    GGML_BACKEND_API void ggml_threadpool_refresh_moe_expert_groups(struct ggml_threadpool * threadpool);
+
     // ggml_graph_plan() has to be called before ggml_graph_compute()
     // when plan.work_size > 0, caller must allocate memory for plan.work_data
     GGML_BACKEND_API struct ggml_cplan ggml_graph_plan(

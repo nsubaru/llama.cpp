@@ -140,6 +140,11 @@ struct llama_moe_cache_stats {
 LLAMA_API llama_memory_breakdown llama_get_moe_cache_memory(const struct llama_context * ctx);
 LLAMA_API llama_moe_cache_stats llama_get_moe_cache_stats(const struct llama_context * ctx);
 
+// Requests a live admission policy change. Contexts observe it before their next graph.
+LLAMA_API void llama_set_moe_cache_adaptive_admission(bool enabled);
+// CPU-served misses above the fixed CPU budget, counted since the current cache was created.
+LLAMA_API uint64_t llama_get_moe_cache_adaptive_bypasses(const struct llama_context * ctx);
+
 // Call between decodes. Keeps the sequence memory and last logits. A failure invalidates the context.
 LLAMA_API bool llama_drop_moe_cache(struct llama_context * ctx);
 // Metadata-only projection, including page padding and growth-dependent compute backing.

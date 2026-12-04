@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -20,6 +21,8 @@
 #include <vector>
 
 namespace {
+
+std::atomic<bool> adaptive_admission_requested{false};
 
 // ClassLRU: one LRU list per frequency class, over the experts of a group of layers
 // slot_map[il][e] is the slot of expert e of layer il, n_slots or later if not cached, the host slot map tensor
@@ -56,6 +59,7 @@ struct moe_cache_lru {
     std::vector<int32_t> uniq;  // the distinct selected experts
     std::vector<int32_t> misses;
     std::vector<uint64_t> token_zero; // [n_tokens] zero slots used by each token
+    uint64_t adaptive_bypasses = 0;
 
     void init(int32_t n_layer, int32_t n_expert, int32_t n_slots) {
         GGML_ASSERT(n_class == (int) std::log2(1.0f/(1.0f - std::exp2(-1.0f/crf_half_life))) + 1);
@@ -183,12 +187,29 @@ struct moe_cache_lru {
         int32_t slot;
     };
 
+    size_t adaptive_cpu_budget(int32_t il, size_t fixed_budget) const {
+        if (misses.empty()) {
+            return fixed_budget;
+        }
+        // Require a second recent use during warm-up. Once full, also protect the next eviction victim.
+        constexpr float min_reuse = 1.6f;
+        const int32_t victim_key = n_filled == n_slots ? key_of[victim(il)] : -1;
+        const float cutoff = victim_key < 0 ? min_reuse :
+            std::max(min_reuse, decayed_crf(key_layer(victim_key), victim_key));
+        const auto cold = std::count_if(misses.begin(), misses.end(), [&](int32_t expert) {
+            return crf[make_key(il, expert)] < cutoff;
+        });
+        const size_t adaptive_cap = (3*misses.size() + 3)/4;
+        return std::max(fixed_budget, std::min((size_t) cold, adaptive_cap));
+    }
+
     // give a slot to each expert selected by ids (n_tokens tokens) in layer il
     // n_cpu(n) of the n misses are left to the CPU and read a zero slot on the device, they are not cached
     // a zero slot is used at most once per token, a miss that does not get one is cached instead
     // returns false if the ids select more distinct experts than there are slots
     template <typename F>
     bool plan(int32_t il, const int32_t * ids, size_t n_ids, int64_t n_tokens, int32_t n_used, int32_t n_zero, F && n_cpu,
+            bool adaptive_admission,
             std::vector<fill> & fills, std::vector<fill> & cpu, size_t & n_hit) {
         fills.clear();
         cpu.clear();
@@ -227,7 +248,8 @@ struct moe_cache_lru {
 
         // the misses with the lowest CRF are left to the CPU, a miss that keeps being used gains CRF and enters the cache
         // all misses are used at the same clock, so their CRF compare without decay
-        const size_t n_c = std::min(n_cpu(misses.size()), misses.size());
+        const size_t fixed_budget = std::min(n_cpu(misses.size()), misses.size());
+        const size_t n_c = adaptive_admission ? adaptive_cpu_budget(il, fixed_budget) : fixed_budget;
         if (n_c > 0) {
             std::sort(misses.begin(), misses.end(), [&](int32_t a, int32_t b) {
                 const float crf_a = crf[make_key(il, a)];
@@ -267,6 +289,9 @@ struct moe_cache_lru {
                 i++;
             }
             misses.erase(misses.begin(), misses.begin() + n_keep);
+            if (adaptive_admission && cpu.size() > fixed_budget) {
+                adaptive_bypasses += cpu.size() - fixed_budget;
+            }
         }
 
         // fill the misses in expert order: victim() takes unused slots, and slots filled by one plan(), in list order,
@@ -409,6 +434,8 @@ struct llama_moe_cache::impl {
     ggml_context_ptr ctx_host;
     ggml_backend_buffer_ptr buf_host;
     size_t buf_host_size = 0;
+
+    bool adaptive_admission = false;
 
     // views used by copy_experts
     ggml_context_ptr ctx_views;
@@ -943,7 +970,8 @@ struct llama_moe_cache::impl {
             return (size_t) (acc >> 16);
         };
         size_t n_hit = 0;
-        if (!g.lru.plan(il, ids.data(), ids.size(), n_tokens, n_used, n_zero, n_cpu, fills, cpu, n_hit)) {
+        if (!g.lru.plan(il, ids.data(), ids.size(), n_tokens, n_used, n_zero, n_cpu,
+                    has_cpu && adaptive_admission, fills, cpu, n_hit)) {
             GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
         }
         if (has_cpu) {
@@ -1135,4 +1163,20 @@ llama_moe_cache_stats llama_moe_cache::get_stats() const {
     result.cpu_misses     = pimpl->stats_small.cpu + pimpl->stats_large.cpu;
     result.uploaded_bytes = pimpl->stats_small.bytes + pimpl->stats_large.bytes;
     return result;
+}
+
+uint64_t llama_moe_cache::get_adaptive_bypasses() const {
+    uint64_t total = 0;
+    for (const auto & group : pimpl->groups) {
+        total += group.lru.adaptive_bypasses;
+    }
+    return total;
+}
+
+void llama_moe_cache::refresh_admission_policy() {
+    pimpl->adaptive_admission = adaptive_admission_requested.load(std::memory_order_relaxed);
+}
+
+void llama_set_moe_cache_adaptive_admission(bool enabled) {
+    adaptive_admission_requested.store(enabled, std::memory_order_relaxed);
 }

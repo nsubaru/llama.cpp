@@ -73,6 +73,8 @@ public:
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
     llama_moe_cache_stats get_stats() const;
+    uint64_t get_adaptive_bypasses() const;
+    void refresh_admission_policy();
 
 private:
     struct impl;

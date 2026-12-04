@@ -218,6 +218,7 @@ struct llama_context {
     llama_memory_breakdown memory_breakdown() const;
     llama_memory_breakdown moe_cache_memory() const;
     llama_moe_cache_stats moe_cache_stats() const;
+    uint64_t moe_cache_adaptive_bypasses() const;
     void drop_moe_cache();
 
     //
