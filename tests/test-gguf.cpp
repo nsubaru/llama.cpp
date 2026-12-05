@@ -1513,9 +1513,13 @@ static std::pair<int, int> test_memory_plan() {
         tensor("output_norm.weight", 32);
         tensor("output.weight", 32, 16);
         tensor("blk.0.attn_norm.weight", 32);
-        tensor("blk.0.attn_q.weight", 32, 32);
-        tensor("blk.0.attn_k.weight", 32, 32);
-        tensor("blk.0.attn_v.weight", 32, 32);
+        if (experts) {
+            tensor("blk.0.attn_q.weight", 32, 32);
+            tensor("blk.0.attn_k.weight", 32, 32);
+            tensor("blk.0.attn_v.weight", 32, 32);
+        } else {
+            tensor("blk.0.attn_qkv.weight", 32, 96);
+        }
         tensor("blk.0.attn_output.weight", 32, 32);
         tensor("blk.0.ffn_norm.weight", 32);
         if (experts) {

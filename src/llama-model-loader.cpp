@@ -1462,7 +1462,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     };
 
     if (files.empty()) {
-        if (flags & TENSOR_SKIP_IF_VIRTUAL) {
+        if (infer_tensor_metadata && (flags & TENSOR_SKIP_IF_VIRTUAL)) {
             return nullptr;
         }
 
