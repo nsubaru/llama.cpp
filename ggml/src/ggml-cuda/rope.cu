@@ -918,11 +918,8 @@ static void rms_norm_mul_rope_cuda(
     } else if (ncols <= 4 * WARP_SIZE) {
         launch_block(std::integral_constant<int, 2 * WARP_SIZE>{}, std::true_type{});
     } else if (ncols <= 8 * WARP_SIZE) {
-        if (nchannels == 1 && nsamples == 1) {
-            launch_block(std::integral_constant<int, 256>{}, std::true_type{});
-        } else {
-            launch_block(std::integral_constant<int, 2 * WARP_SIZE>{}, std::true_type{});
-        }
+        // Keep the RMS reduction order identical when independent rows are batched.
+        launch_block(std::integral_constant<int, 256>{}, std::true_type{});
     } else if (ncols < 1024) {
         launch_block(std::integral_constant<int, 256>{}, std::true_type{});
     } else {

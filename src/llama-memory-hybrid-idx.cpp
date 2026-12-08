@@ -584,7 +584,9 @@ uint32_t llama_memory_hybrid_idx_context::get_n_stream() const {
     return ns_ubatch[i_cur];
 }
 
-llama_memory_hybrid_idx_context::kpool_access::kpool_access(ggml_context * ctx, ggml_tensor * k, int64_t n_embd) : ctx(ctx) {
+llama_memory_hybrid_idx_context::kpool_access::kpool_access(
+        ggml_context * ctx, ggml_tensor * k, int64_t n_embd, ggml_backend_sched_t sched, ggml_backend_t backend_cpu)
+    : ctx(ctx), sched(sched), host_backend(k->buffer && ggml_backend_buffer_is_host(k->buffer) ? backend_cpu : nullptr) {
     // rows are the per-token part (glm5-next: key | gate, qwen4exp: key), then the pooled key
     const int64_t n_tok = k->ne[0] - n_embd;
     GGML_ASSERT(n_tok > 0 && n_tok % n_embd == 0);
@@ -597,8 +599,18 @@ llama_memory_hybrid_idx_context::kpool_access::kpool_access(ggml_context * ctx, 
     pooled   = ggml_view_2d(ctx, k, n_embd, n_cells, k->nb[1], ggml_row_size(k->type, n_tok));
 }
 
+ggml_tensor * llama_memory_hybrid_idx_context::kpool_access::gather(ggml_tensor * rows, ggml_tensor * idxs) const {
+    ggml_tensor * result = ggml_get_rows(ctx, rows, idxs);
+    if (host_backend) {
+        // A reserved cache can have uncommitted rows between streams. Gather the selected rows on the cache's
+        // backend so the scheduler can move the compact result instead of copying the entire storage view.
+        ggml_backend_sched_set_tensor_backend(sched, result, host_backend);
+    }
+    return result;
+}
+
 ggml_tensor * llama_memory_hybrid_idx_context::kpool_access::gather_key_gate(ggml_tensor * idxs) const {
-    return ggml_get_rows(ctx, key_gate, idxs);
+    return gather(key_gate, idxs);
 }
 
 ggml_tensor * llama_memory_hybrid_idx_context::kpool_access::scatter_pooled(ggml_tensor * values, ggml_tensor * idxs) const {
@@ -606,14 +618,14 @@ ggml_tensor * llama_memory_hybrid_idx_context::kpool_access::scatter_pooled(ggml
 }
 
 ggml_tensor * llama_memory_hybrid_idx_context::kpool_access::gather_pooled(ggml_tensor * idxs) const {
-    return ggml_get_rows(ctx, pooled, idxs);
+    return gather(pooled, idxs);
 }
 
 llama_memory_hybrid_idx_context::kpool_access llama_memory_hybrid_idx_context::get_kpool_access(
-        ggml_context * ctx, int32_t il, int64_t n_embd) const {
+        ggml_context * ctx, int32_t il, int64_t n_embd, ggml_backend_sched_t sched, ggml_backend_t backend_cpu) const {
     GGML_ASSERT(mem != nullptr && mem->get_mem_idx() != nullptr);
 
-    return kpool_access(ctx, mem->get_mem_idx()->get_k_storage(il), n_embd);
+    return kpool_access(ctx, mem->get_mem_idx()->get_k_storage(il), n_embd, sched, backend_cpu);
 }
 
 // k-pool DSA indexer (glm5-next, qwen4exp QSA)

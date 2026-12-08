@@ -142,8 +142,24 @@ LLAMA_API llama_moe_cache_stats llama_get_moe_cache_stats(const struct llama_con
 
 // Requests a live admission policy change. Contexts observe it before their next graph.
 LLAMA_API void llama_set_moe_cache_adaptive_admission(bool enabled);
+// Overrides adaptive admission for graphs built on this thread. Use -1 to follow the process setting.
+LLAMA_API int llama_exchange_moe_cache_adaptive_admission_override(int enabled);
+// Overrides the CPU miss share on the next graph when the context reserved CPU routing.
+// Pass -1 to restore each context's configured share, or an integer from 0 to 100.
+LLAMA_API bool llama_set_moe_cache_cpu_share_override(int percent);
+// Sets the largest microbatch eligible for the expert cache in newly created caches. Default: 32.
+LLAMA_API bool llama_set_moe_cache_max_batch(uint32_t tokens);
+// Calling-thread transfer policy: 0 serial, 1 batched, 2 batched with decode cache preservation.
+LLAMA_API void llama_set_moe_cache_bulk_prefill_mode(int mode);
+// Allows GPU cache misses to be computed from borrowed experts during large prefill in newly created caches.
+LLAMA_API void llama_set_moe_cache_hybrid_prefill(bool enabled);
+// Called on the coordinating thread around route readback, cache planning and expert uploads for large microbatches.
+typedef void (*llama_moe_cache_transfer_callback)(void * user_data, bool entering);
+LLAMA_API void llama_set_moe_cache_transfer_callback(llama_moe_cache_transfer_callback callback, void * user_data);
 // CPU-served misses above the fixed CPU budget, counted since the current cache was created.
 LLAMA_API uint64_t llama_get_moe_cache_adaptive_bypasses(const struct llama_context * ctx);
+// Number of device route masks used by the context to plan streamed expert copies.
+LLAMA_API uint64_t llama_get_moe_device_route_masks(const struct llama_context * ctx);
 
 // Call between decodes. Keeps the sequence memory and last logits. A failure invalidates the context.
 LLAMA_API bool llama_drop_moe_cache(struct llama_context * ctx);

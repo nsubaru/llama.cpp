@@ -610,11 +610,23 @@ static std::vector<llama_model_tensor_part> describe_expert_parts(const void * d
         int layer = -1;
         if (sscanf(name.c_str(), "blk.%d.", &layer) != 1 || layer < 0) continue;
         bool bank = false;
+        int64_t scaled_bank = -1;
         for (auto kind : {LLM_TENSOR_FFN_GATE_EXPS, LLM_TENSOR_FFN_UP_EXPS,
                           LLM_TENSOR_FFN_DOWN_EXPS, LLM_TENSOR_FFN_GATE_UP_EXPS}) {
-            bank = bank || name == tn(kind, "weight", layer).str();
+            const auto weight = tn(kind, "weight", layer).str();
+            if (name == weight) {
+                bank = true;
+                break;
+            }
+            if (name == tn(kind, "scale", layer).str() || name == tn(kind, "input_scale", layer).str()) {
+                const auto weight_idx = gguf_find_tensor(meta.get(), weight.c_str());
+                if (weight_idx >= 0 && gguf_get_tensor_type(meta.get(), weight_idx) == GGML_TYPE_NVFP4) {
+                    scaled_bank = weight_idx;
+                }
+                break;
+            }
         }
-        if (!bank) {
+        if (!bank && scaled_bank < 0) {
             if (name.find("_exps.") != std::string::npos || name.find("_ch_exps.") != std::string::npos) {
                 throw std::runtime_error("unsupported routed expert tensor: " + name);
             }
@@ -622,15 +634,25 @@ static std::vector<llama_model_tensor_part> describe_expert_parts(const void * d
         }
         const auto * ne = gguf_get_tensor_ne(meta.get(), i);
         const auto type = gguf_get_tensor_type(meta.get(), i);
-        if (name.size() >= sizeof(llama_model_tensor_part::name) || ne[2] != experts || ne[3] != 1 ||
-            ne[0] <= 0 || ne[1] <= 0 || ne[0] % ggml_blck_size(type) != 0) {
-            throw std::runtime_error("unsupported expert bank layout: " + name);
-        }
         const size_t base = gguf_get_data_offset(meta.get());
         const size_t offset = gguf_get_tensor_offset(meta.get(), i);
         const size_t bytes = gguf_get_tensor_size(meta.get(), i);
         if (base > size || offset > size - base || bytes > size - base - offset) {
-            throw std::runtime_error("expert bank is outside GGUF view");
+            throw std::runtime_error("expert tensor is outside GGUF view: " + name);
+        }
+        if (scaled_bank >= 0) {
+            const auto * weight_ne = gguf_get_tensor_ne(meta.get(), scaled_bank);
+            const bool scalar_or_expert = ne[1] == 1 && (ne[0] == 1 || ne[0] == experts);
+            const bool per_channel = ne[0] == weight_ne[1] && ne[1] == experts;
+            if (type != GGML_TYPE_F32 || ne[2] != 1 || ne[3] != 1 || (!scalar_or_expert && !per_channel)) {
+                throw std::runtime_error("unsupported expert scale layout: " + name);
+            }
+            // The model loader binds scales from the original GGUF. Only weight payloads become separate banks.
+            continue;
+        }
+        if (name.size() >= sizeof(llama_model_tensor_part::name) || ne[2] != experts || ne[3] != 1 ||
+            ne[0] <= 0 || ne[1] <= 0 || ne[0] % ggml_blck_size(type) != 0) {
+            throw std::runtime_error("unsupported expert bank layout: " + name);
         }
         llama_model_tensor_part part{};
         memcpy(part.name, name.c_str(), name.size() + 1);

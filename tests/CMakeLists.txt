@@ -374,6 +374,11 @@ if (GGML_METAL AND NOT GGML_BACKEND_DL)
 endif()
 
 llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
+if (GGML_CUDA)
+    llama_build(test-moe-route-mask.cpp LINK ggml)
+    llama_test(test-moe-route-mask LABEL "behavior backend")
+    set_tests_properties(test-moe-route-mask PROPERTIES SKIP_RETURN_CODE 77)
+endif()
 
 llama_build_and_test(test-backend-tensor.cpp LINK ggml)
 llama_build_and_test(test-sleep.cpp LINK ggml)

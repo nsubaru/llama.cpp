@@ -900,7 +900,7 @@ ggml_tensor * llama_model_glm5_next::graph::build_kpool_select(
     packed = ggml_reshape_3d(ctx0, packed, 3*n_embd_indexer, 1, n_tokens);
     ggml_build_forward_expand(gf, mctx_lid->cpy_k(ctx0, packed, inp_kpool->k_idxs, il));
 
-    auto kpool_cache = mctx_hyb->get_kpool_access(ctx0, il, n_embd_indexer);
+    auto kpool_cache = mctx_hyb->get_kpool_access(ctx0, il, n_embd_indexer, sched, backend_cpu);
     const int64_t n_kv = mctx_lid->get_n_kv();
 
     // flash attention requires an f16 mask

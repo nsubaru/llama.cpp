@@ -1698,7 +1698,7 @@ static std::pair<int, int> test_expert_parts() {
         else fprintf(stderr, "expert paging: %s failed\n", name);
     };
     for (bool fused : {false, true}) {
-        for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0}) {
+        for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_NVFP4}) {
             ggml_context * ctx = ggml_init({1024*1024, nullptr, true});
             gguf_context * meta = gguf_init_empty();
             gguf_set_val_str(meta, "general.architecture", "qwen3next");
@@ -1712,6 +1712,15 @@ static std::pair<int, int> test_expert_parts() {
                 ggml_set_name(tensor, name);
                 gguf_add_tensor(meta, tensor);
                 bytes += GGML_PAD(ggml_nbytes(tensor), 32);
+                if (type == GGML_TYPE_NVFP4) {
+                    const std::string base(name, strlen(name) - strlen(".weight"));
+                    for (const char * suffix : {".scale", ".input_scale"}) {
+                        auto * scale = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3);
+                        ggml_set_name(scale, (base + suffix).c_str());
+                        gguf_add_tensor(meta, scale);
+                        bytes += GGML_PAD(ggml_nbytes(scale), 32);
+                    }
+                }
             }
             const size_t header = gguf_get_meta_size(meta);
             std::vector<uint8_t> source(header+bytes, 0);
@@ -1719,7 +1728,9 @@ static std::pair<int, int> test_expert_parts() {
             std::vector<llama_model_tensor_part> parts(names.size());
             check(llama_model_describe_expert_parts(source.data(), source.size(), nullptr, 0) == (int)names.size(), "bank count");
             check(llama_model_describe_expert_parts(source.data(), source.size(), parts.data(), parts.size()) == (int)names.size(), "bank metadata");
-            check(llama_model_describe_expert_parts(source.data(), source.size()-1, nullptr, 0) == -1, "truncated bank");
+            const auto last = gguf_get_n_tensors(meta) - 1;
+            const auto payload_end = header + gguf_get_tensor_offset(meta, last) + gguf_get_tensor_size(meta, last);
+            check(llama_model_describe_expert_parts(source.data(), payload_end-1, nullptr, 0) == -1, "truncated expert tensor");
             for (size_t i=0; i<parts.size(); ++i) {
                 const auto & part = parts[i];
                 check(std::string(part.name) == names[i] && part.ne[2] == 3 && part.type == type, "preserved layout");

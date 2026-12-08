@@ -3,6 +3,10 @@
 #include "common.cuh"
 #include "ggml-backend-impl.h"
 
+// The policy captured at graph submission for routed quantized matmuls.
+bool ggml_cuda_moe_prefers_batched(const ggml_tensor * dst, int cc);
+bool ggml_cuda_moe_uses_mmq_few(const ggml_tensor * dst, int cc);
+
 // whether a mat-vec node can use the fused MMVQ path
 bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor);
 

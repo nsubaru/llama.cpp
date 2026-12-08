@@ -3369,16 +3369,33 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     const size_t  expert_size = src->nb[2];
 
     if (ids != st.ids || (int64_t) st.used.size() != n_expert) {
-        st.ids_data.resize(ggml_nbytes(ids)/sizeof(int32_t));
-        ggml_backend_tensor_get_async(backend, ids, st.ids_data.data(), 0, ggml_nbytes(ids));
-        ggml_backend_synchronize(backend);
-
         st.used.assign(n_expert, false);
-        for (int64_t i1 = 0; i1 < ids->ne[1]; i1++) {
-            for (int64_t i0 = 0; i0 < ids->ne[0]; i0++) {
-                const int32_t id = st.ids_data[i1*ids->nb[1]/sizeof(int32_t) + i0*ids->nb[0]/sizeof(int32_t)];
-                GGML_ASSERT(id >= 0 && id < n_expert);
-                st.used[id] = true;
+        bool mask_ready = false;
+        if (ggml_nelements(ids) >= 256) {
+            const auto reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+            using read_mask_fn = bool (*)(ggml_backend_t, const ggml_tensor *, size_t, uint32_t *);
+            const auto read_mask = reg ? (read_mask_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_moe_read_route_mask") : nullptr;
+            if (read_mask) {
+                st.route_mask.resize((n_expert + 31)/32 + 1);
+                mask_ready = read_mask(backend, ids, n_expert, st.route_mask.data());
+            }
+        }
+        if (mask_ready) {
+            ++st.device_masks;
+            for (int64_t expert = 0; expert < n_expert; ++expert) {
+                st.used[expert] = (st.route_mask[expert/32] >> (expert % 32)) & 1u;
+            }
+        } else {
+            st.ids_data.resize(ggml_nbytes(ids)/sizeof(int32_t));
+            ggml_backend_tensor_get_async(backend, ids, st.ids_data.data(), 0, ggml_nbytes(ids));
+            ggml_backend_synchronize(backend);
+
+            for (int64_t i1 = 0; i1 < ids->ne[1]; i1++) {
+                for (int64_t i0 = 0; i0 < ids->ne[0]; i0++) {
+                    const int32_t id = st.ids_data[i1*ids->nb[1]/sizeof(int32_t) + i0*ids->nb[0]/sizeof(int32_t)];
+                    GGML_ASSERT(id >= 0 && id < n_expert);
+                    st.used[id] = true;
+                }
             }
         }
 
@@ -5438,6 +5455,10 @@ llama_moe_cache_stats llama_get_moe_cache_stats(const struct llama_context * ctx
 
 uint64_t llama_get_moe_cache_adaptive_bypasses(const struct llama_context * ctx) {
     return ctx->moe_cache_adaptive_bypasses();
+}
+
+uint64_t llama_get_moe_device_route_masks(const struct llama_context * ctx) {
+    return ctx->moe_device_route_masks();
 }
 
 bool llama_drop_moe_cache(struct llama_context * ctx) {

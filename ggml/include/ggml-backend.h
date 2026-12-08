@@ -29,6 +29,16 @@ extern "C" {
     typedef struct ggml_backend_reg * ggml_backend_reg_t;
     typedef struct ggml_backend_device * ggml_backend_dev_t;
 
+    // Independent, source-ordered ranges for explicit uploads from a mapped expert tensor.
+    struct ggml_backend_moe_upload_range {
+        size_t src_offset;
+        size_t dst_offset;
+        size_t size;
+    };
+
+    typedef bool (*ggml_backend_upload_moe_ranges_t)(ggml_backend_t backend, struct ggml_tensor * dst, const struct ggml_tensor * src,
+                                                    const struct ggml_backend_moe_upload_range * ranges, size_t count);
+
 
     //
     // Backend buffer type

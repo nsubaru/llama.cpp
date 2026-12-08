@@ -88,6 +88,7 @@
 #include <cfloat>
 #include <initializer_list>
 #include <limits>
+#include <type_traits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -2473,6 +2474,117 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     return false;
 }
 
+enum cuda_moe_kernel_policy {
+    CUDA_MOE_KERNEL_AUTO,
+    CUDA_MOE_KERNEL_VECTOR_FIRST,
+    CUDA_MOE_KERNEL_BATCHED,
+};
+
+static std::atomic<int> cuda_moe_kernel_preference{CUDA_MOE_KERNEL_AUTO};
+static std::atomic<int> cuda_moe_route_mask_policy{0};
+static thread_local int cuda_moe_kernel_for_graph = CUDA_MOE_KERNEL_AUTO;
+
+static bool ggml_backend_cuda_set_moe_route_mask_policy(int policy) {
+    if (policy < 0 || policy > 2) {
+        return false;
+    }
+
+    cuda_moe_route_mask_policy.store(policy, std::memory_order_relaxed);
+    return true;
+}
+
+template <bool warp_aggregated>
+static __global__ void ggml_cuda_moe_route_mask(const int32_t * ids, size_t expert_rows, size_t count,
+        size_t stride0, size_t stride1, size_t experts, uint32_t * mask, size_t words) {
+    const size_t index = size_t(blockIdx.x)*blockDim.x + threadIdx.x;
+    const uint32_t expert = index < count ? ids[(index % expert_rows)*stride0 + (index/expert_rows)*stride1] : UINT32_MAX;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (warp_aggregated) {
+        const unsigned valid = __ballot_sync(__activemask(), expert < experts);
+        if (expert < experts) {
+            const unsigned peers = __match_any_sync(valid, expert/32);
+            const unsigned bits = __reduce_or_sync(peers, 1u << (expert % 32));
+            if ((threadIdx.x & 31) == unsigned(__ffs(peers) - 1)) {
+                atomicOr(mask + expert/32, bits);
+            }
+        } else if (index < count) {
+            atomicOr(mask + words, 1u);
+        }
+        return;
+    }
+#endif
+    if (index >= count) {
+        return;
+    }
+
+    if (expert < experts) {
+        atomicOr(mask + expert/32, 1u << (expert % 32));
+    } else {
+        atomicOr(mask + words, 1u);
+    }
+}
+
+static bool ggml_backend_cuda_moe_read_route_mask(ggml_backend_t backend, const ggml_tensor * ids, size_t experts, uint32_t * mask) {
+    const size_t count = ggml_nelements(ids);
+    const int policy = cuda_moe_route_mask_policy.load(std::memory_order_relaxed);
+    if (policy == 0 || count < 256 || ids->type != GGML_TYPE_I32 ||
+            ids->ne[2] != 1 || ids->ne[3] != 1 || ids->nb[0] % sizeof(int32_t) || ids->nb[1] % sizeof(int32_t)) {
+        return false;
+    }
+
+    auto * ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
+    if (!ids->buffer || ggml_backend_buffer_get_type(ids->buffer) != ggml_backend_cuda_buffer_type(ctx->device)) {
+        return false;
+    }
+
+    ggml_cuda_set_device(ctx->device);
+    const auto stream = ctx->stream();
+    const size_t words = (experts + 31)/32;
+    const size_t bytes = (words + 1)*sizeof(uint32_t);
+    ggml_cuda_pool_alloc<uint32_t> device_mask(ctx->pool());
+    try {
+        device_mask.alloc(words + 1);
+    } catch (const std::bad_alloc &) {
+        return false;
+    }
+    CUDA_CHECK(cudaMemsetAsync(device_mask.ptr, 0, bytes, stream));
+    constexpr unsigned block_size = 256;
+    const unsigned blocks = (count + block_size - 1)/block_size;
+    const auto * routes = static_cast<const int32_t *>(ids->data);
+    const size_t stride0 = ids->nb[0]/sizeof(int32_t);
+    const size_t stride1 = ids->nb[1]/sizeof(int32_t);
+    if (policy == 2) {
+        ggml_cuda_moe_route_mask<true><<<blocks, block_size, 0, stream>>>(
+            routes, ids->ne[0], count, stride0, stride1, experts, device_mask.ptr, words);
+    } else {
+        ggml_cuda_moe_route_mask<false><<<blocks, block_size, 0, stream>>>(
+            routes, ids->ne[0], count, stride0, stride1, experts, device_mask.ptr, words);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaMemcpyAsync(mask, device_mask.ptr, bytes, cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    return mask[words] == 0;
+}
+
+static bool ggml_backend_cuda_set_moe_kernel_policy(int policy) {
+    if (policy < CUDA_MOE_KERNEL_AUTO || policy > CUDA_MOE_KERNEL_BATCHED) {
+        return false;
+    }
+
+    cuda_moe_kernel_preference.store(policy, std::memory_order_relaxed);
+    return true;
+}
+
+bool ggml_cuda_moe_prefers_batched(const ggml_tensor * dst, int cc) {
+    return cuda_moe_kernel_for_graph == CUDA_MOE_KERNEL_BATCHED &&
+        ggml_cuda_should_use_mmq(dst->src[0]->type, cc, dst->src[1]->ne[2], dst->src[0]->ne[2]);
+}
+
+bool ggml_cuda_moe_uses_mmq_few(const ggml_tensor * dst, int cc) {
+    return cuda_moe_kernel_for_graph != CUDA_MOE_KERNEL_VECTOR_FIRST &&
+        ggml_cuda_should_use_mmq_few(dst->src[0], dst->src[1], dst->src[2], dst, cc);
+}
+
 // returns true when ggml_cuda_mul_mat_id takes the fallback path that requires stream synchronization
 // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
 static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int cc) {
@@ -2494,7 +2606,7 @@ static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int c
         }
     }
 
-    if (ggml_cuda_should_use_mmq_few(src0, src1, dst->src[2], dst, cc)) {
+    if (ggml_cuda_moe_uses_mmq_few(dst, cc)) {
         return false;
     }
 
@@ -2535,8 +2647,13 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
     // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
     if ((src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16) && dst->type == GGML_TYPE_F32) {
+        if (ggml_cuda_moe_prefers_batched(dst, cc)) {
+            ggml_cuda_mul_mat_q(ctx, src0, src1, ids, dst, scale_fold ? &fusion : nullptr);
+            return scale_fold;
+        }
+
         // up to 24 tokens few-row MMQ is faster than MMQ, on DGX Spark also faster than MMVQ
-        const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, ids, dst, cc);
+        const bool use_mmq_few = ggml_cuda_moe_uses_mmq_few(dst, cc);
 
         static_assert(MMVQ_MAX_BATCH_SIZE == MMVF_MAX_BATCH_SIZE);
         if (!use_mmq_few && ne2 <= MMVQ_MAX_BATCH_SIZE) {
@@ -2585,9 +2702,9 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     const int64_t n_expert_used = ids->ne[0];
     const int64_t ne_get_rows = ne12 * n_expert_used;
 
-    std::vector<int32_t> ids_to_sorted_host;
-    ids_to_sorted_host.reserve(2*ne_get_rows);
-    std::vector<int32_t> ids_from_sorted_host(ne_get_rows);
+    std::vector<int32_t> ids_sorted_host(2*ne_get_rows);
+    int32_t * to_sorted = ids_sorted_host.data();
+    int32_t * from_sorted = to_sorted + ne_get_rows;
 
     ggml_cuda_pool_alloc<int32_t> ids_buf_dev(ctx.pool(), 2*ne_get_rows);
 
@@ -2600,26 +2717,30 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     CUDA_CHECK(cudaMemcpyAsync(ids_host.data(), ids->data, ggml_nbytes(ids), cudaMemcpyDeviceToHost, stream));
     CUDA_CHECK(cudaStreamSynchronize(stream));
 
-    for (int64_t i02 = 0; i02 < ne02; ++i02) { // expert matrices
-        for (int64_t i12 = 0; i12 < ne12; ++i12) { // tokens
-            for (int64_t iex = 0; iex < n_expert_used; ++iex) {
-                const int32_t expert_to_use = *(const int32_t *)(ids_host.data() + i12*ids->nb[1] + iex*ids->nb[0]);
-                assert(expert_to_use >= 0 && expert_to_use < ne02);
-                if (expert_to_use == i02) {
-                    ids_from_sorted_host[i12*n_expert_used + iex] = ids_to_sorted_host.size();
-                    ids_to_sorted_host.push_back(i12*ne11 + iex % ne11);
-                    tokens_per_expert[i02]++;
-                    // TODO: removing the break here was done to make duplicate IDs work but this caused a ~10% performance regression, better solution needed.
-                    // break;
-                }
-            }
+    // Build stable expert buckets in two passes, retaining repeated routes for each token.
+    for (int64_t token = 0; token < ne12; ++token) {
+        for (int64_t route = 0; route < n_expert_used; ++route) {
+            const int32_t expert = *(const int32_t *)(ids_host.data() + token*ids->nb[1] + route*ids->nb[0]);
+            GGML_ASSERT(expert >= 0 && expert < ne02);
+            ++tokens_per_expert[expert];
         }
     }
-    GGML_ASSERT(ids_to_sorted_host.size() == size_t(ne_get_rows));
 
-    ids_to_sorted_host.insert(ids_to_sorted_host.end(), ids_from_sorted_host.begin(), ids_from_sorted_host.end());
+    std::vector<int32_t> expert_positions(ne02);
+    for (int64_t expert = 1; expert < ne02; ++expert) {
+        expert_positions[expert] = expert_positions[expert - 1] + tokens_per_expert[expert - 1];
+    }
 
-    CUDA_CHECK(cudaMemcpyAsync(ids_buf_dev.ptr, ids_to_sorted_host.data(), 2*ne_get_rows*sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    for (int64_t token = 0; token < ne12; ++token) {
+        for (int64_t route = 0; route < n_expert_used; ++route) {
+            const int32_t expert = *(const int32_t *)(ids_host.data() + token*ids->nb[1] + route*ids->nb[0]);
+            const int32_t pos = expert_positions[expert]++;
+            from_sorted[token*n_expert_used + route] = pos;
+            to_sorted[pos] = token*ne11 + route % ne11;
+        }
+    }
+
+    CUDA_CHECK(cudaMemcpyAsync(ids_buf_dev.ptr, ids_sorted_host.data(), ids_sorted_host.size()*sizeof(int32_t), cudaMemcpyHostToDevice, stream));
     CUDA_CHECK(cudaStreamSynchronize(stream));
 
     const int32_t * ids_to_sorted   = ids_buf_dev.ptr + 0*ne_get_rows;
@@ -3158,12 +3279,289 @@ static void ggml_backend_cuda_free(ggml_backend_t backend) {
     delete backend;
 }
 
+// Only a caller-owned prefill scope may use this transfer window. One scope
+// per process bounds the additional pinning even with concurrent contexts.
+static std::atomic_flag ggml_cuda_moe_staging_in_use = ATOMIC_FLAG_INIT;
+
+struct ggml_cuda_moe_staging {
+    struct slot {
+        cudaEvent_t first = nullptr;
+        cudaEvent_t last = nullptr;
+        bool pending = false;
+    };
+
+    std::array<slot, 4> slots;
+    char * data = nullptr;
+    size_t capacity = 0;
+    size_t next = 0;
+    int device = -1;
+    uint64_t bytes = 0;
+    uint64_t chunks = 0;
+    uint64_t host_copies = 0;
+    uint64_t submissions = 0;
+    uint64_t batch_calls = 0;
+    bool batch_upload = false;
+    bool batch_supported = true;
+    void (*copy_callback)(void * user_data, void * dst, const void * src, size_t size) = nullptr;
+    void * copy_data = nullptr;
+    int64_t copy_us = 0;
+    int64_t submit_us = 0;
+    int64_t wait_us = 0;
+    double dma_ms = 0;
+
+    void retire(slot & item) {
+        if (!item.pending) {
+            return;
+        }
+        const int64_t start = ggml_time_us();
+        CUDA_CHECK(cudaEventSynchronize(item.last));
+        wait_us += ggml_time_us() - start;
+        float elapsed = 0;
+        CUDA_CHECK(cudaEventElapsedTime(&elapsed, item.first, item.last));
+        dma_ms += elapsed;
+        item.pending = false;
+    }
+
+    size_t acquire_slot() {
+        const size_t index = next++ % slots.size();
+        auto & item = slots[index];
+        if (!item.first) {
+            CUDA_CHECK(cudaEventCreate(&item.first));
+            CUDA_CHECK(cudaEventCreate(&item.last));
+        }
+        retire(item);
+        return index;
+    }
+
+    void pack(void * dst, const void * src, size_t size) {
+        if (copy_callback) {
+            copy_callback(copy_data, dst, src, size);
+        } else {
+            memcpy(dst, src, size);
+        }
+        host_copies++;
+    }
+};
+
+static thread_local ggml_cuda_moe_staging ggml_cuda_moe_transfer;
+
+static bool ggml_backend_cuda_begin_moe_staging(size_t capacity) {
+    constexpr size_t mib = 1024 * 1024;
+    if (capacity < 64 * mib || capacity > 1024 * mib || capacity % mib != 0 || ggml_cuda_moe_transfer.data ||
+            ggml_cuda_moe_staging_in_use.test_and_set(std::memory_order_acquire)) {
+        return false;
+    }
+    char * data = static_cast<char *>(ggml_cuda_host_malloc(capacity));
+    if (!data) {
+        ggml_cuda_moe_staging_in_use.clear(std::memory_order_release);
+        return false;
+    }
+    ggml_backend_account_allocation(GGML_BACKEND_ALLOCATION_PINNED, capacity, false);
+    ggml_cuda_moe_transfer.data = data;
+    ggml_cuda_moe_transfer.capacity = capacity;
+    return true;
+}
+
+static bool ggml_backend_cuda_begin_moe_staging_batched(size_t capacity) {
+    if (!ggml_backend_cuda_begin_moe_staging(capacity)) {
+        return false;
+    }
+    ggml_cuda_moe_transfer.batch_upload = true;
+    return true;
+}
+
+static void ggml_backend_cuda_set_moe_staging_copy(void (*callback)(void *, void *, const void *, size_t), void * user_data) {
+    ggml_cuda_moe_transfer.copy_callback = callback;
+    ggml_cuda_moe_transfer.copy_data = user_data;
+}
+
+static void ggml_backend_cuda_end_moe_staging() {
+    auto & staging = ggml_cuda_moe_transfer;
+    if (!staging.data) {
+        return;
+    }
+    if (staging.device >= 0) {
+        ggml_cuda_set_device(staging.device);
+        for (auto & slot : staging.slots) {
+            staging.retire(slot);
+            if (slot.first) {
+                CUDA_CHECK(cudaEventDestroy(slot.first));
+                CUDA_CHECK(cudaEventDestroy(slot.last));
+            }
+        }
+    }
+    GGML_LOG_INFO("moe_staging: capacity_bytes=%zu staged_bytes=%" PRIu64 " chunks=%" PRIu64
+        " host_copies=%" PRIu64 " submissions=%" PRIu64 " batch_calls=%" PRIu64
+        " cpu_copy_us=%" PRId64 " submit_us=%" PRId64 " wait_us=%" PRId64 " dma_ms=%.3f\n",
+        staging.capacity, staging.bytes, staging.chunks, staging.host_copies, staging.submissions, staging.batch_calls,
+        staging.copy_us, staging.submit_us, staging.wait_us, staging.dma_ms);
+    CUDA_CHECK(cudaFreeHost(staging.data));
+    ggml_backend_account_allocation(GGML_BACKEND_ALLOCATION_PINNED, staging.capacity, true);
+    staging = {};
+    ggml_cuda_moe_staging_in_use.clear(std::memory_order_release);
+}
+
+static bool ggml_backend_cuda_upload_moe_staged(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+    auto & staging = ggml_cuda_moe_transfer;
+    if (!staging.data || size < 256 * 1024) {
+        return false;
+    }
+    auto * ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
+    const auto buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
+    if (buf->buft != ggml_backend_cuda_buffer_type(ctx->device) || (staging.device >= 0 && staging.device != ctx->device)) {
+        return false;
+    }
+    staging.device = ctx->device;
+    ggml_cuda_set_device(ctx->device);
+    const auto stream = ctx->stream();
+    const size_t slot_size = staging.capacity / staging.slots.size();
+    auto * dst = static_cast<char *>(tensor->data) + offset;
+    const auto * src = static_cast<const char *>(data);
+    for (size_t done = 0; done < size; ) {
+        const size_t slot_index = staging.acquire_slot();
+        auto & slot = staging.slots[slot_index];
+
+        const size_t count = std::min(slot_size, size - done);
+        char * pinned = staging.data + slot_index * slot_size;
+        const int64_t copy_start = ggml_time_us();
+        staging.pack(pinned, src + done, count);
+        const int64_t submit_start = ggml_time_us();
+        staging.copy_us += submit_start - copy_start;
+
+        // Use the consumer stream to preserve ordering with existing expert
+        // uploads, cache hits and all kernels reading the destination.
+        CUDA_CHECK(cudaEventRecord(slot.first, stream));
+        CUDA_CHECK(cudaMemcpyAsync(dst + done, pinned, count, cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaEventRecord(slot.last, stream));
+        staging.submit_us += ggml_time_us() - submit_start;
+        slot.pending = true;
+        staging.chunks++;
+        staging.submissions++;
+        done += count;
+    }
+    staging.bytes += size;
+    return true;
+}
+
+static bool ggml_backend_cuda_upload_moe_ranges(ggml_backend_t backend, ggml_tensor * dst, const ggml_tensor * src,
+        const ggml_backend_moe_upload_range * ranges, size_t count) {
+    auto & staging = ggml_cuda_moe_transfer;
+    if (!staging.batch_upload || count == 0 || !ggml_backend_tensor_is_borrowed_read_only(src)) {
+        return false;
+    }
+    auto * ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
+    const auto buf = dst->view_src ? dst->view_src->buffer : dst->buffer;
+    if (buf->buft != ggml_backend_cuda_buffer_type(ctx->device) || (staging.device >= 0 && staging.device != ctx->device)) {
+        return false;
+    }
+    staging.device = ctx->device;
+    ggml_cuda_set_device(ctx->device);
+    const auto stream = ctx->stream();
+    const size_t slot_size = staging.capacity / staging.slots.size();
+    const auto * source = static_cast<const char *>(src->data);
+    auto * target = static_cast<char *>(dst->data);
+    std::array<void *, 128> targets;
+    std::array<void *, 128> sources;
+    std::array<size_t, 128> sizes;
+
+    size_t index = 0;
+    size_t consumed = 0;
+    while (index < count) {
+        const size_t slot_index = staging.acquire_slot();
+        auto & slot = staging.slots[slot_index];
+        char * pinned = staging.data + slot_index * slot_size;
+        size_t packed = 0;
+        size_t nr = 0;
+        size_t copy_offset = 0;
+        size_t copy_first = 0;
+        size_t copy_end = 0;
+        const int64_t copy_start = ggml_time_us();
+        while (index < count && packed < slot_size && nr < sizes.size()) {
+            const auto & range = ranges[index];
+            const size_t from = range.src_offset + consumed;
+            const size_t amount = std::min(range.size - consumed, slot_size - packed);
+            if (copy_end != from) {
+                if (copy_end != copy_first) {
+                    staging.pack(pinned + copy_offset, source + copy_first, copy_end - copy_first);
+                }
+                copy_first = from;
+                copy_offset = packed;
+            }
+            copy_end = from + amount;
+            sources[nr] = pinned + packed;
+            targets[nr] = target + range.dst_offset + consumed;
+            sizes[nr++] = amount;
+            packed += amount;
+            consumed += amount;
+            if (consumed == range.size) {
+                index++;
+                consumed = 0;
+            }
+        }
+        staging.pack(pinned + copy_offset, source + copy_first, copy_end - copy_first);
+        const int64_t submit_start = ggml_time_us();
+        staging.copy_us += submit_start - copy_start;
+        CUDA_CHECK(cudaEventRecord(slot.first, stream));
+        bool batched = false;
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 12090
+        if (nr > 1 && staging.batch_supported && !staging.copy_callback) {
+            cudaMemcpyAttributes attributes = {};
+            attributes.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
+            size_t attributes_index = 0;
+#if CUDART_VERSION >= 13000
+            // CUDA 13 SDKs use two pointer-array signatures.
+            const auto status = [&](auto copy) {
+                if constexpr (std::is_invocable_v<decltype(copy), void **, void **, size_t *, size_t,
+                                  cudaMemcpyAttributes *, size_t *, size_t, cudaStream_t>) {
+                    return copy(targets.data(), sources.data(), sizes.data(), nr, &attributes, &attributes_index, 1, stream);
+                } else {
+                    std::array<const void *, 128> batch_targets;
+                    std::array<const void *, 128> batch_sources;
+                    std::copy_n(targets.begin(), nr, batch_targets.begin());
+                    std::copy_n(sources.begin(), nr, batch_sources.begin());
+                    return copy(batch_targets.data(), batch_sources.data(), sizes.data(), nr, &attributes, &attributes_index, 1, stream);
+                }
+            }(&cudaMemcpyBatchAsync);
+#else
+            size_t failed_index = 0;
+            const auto status = cudaMemcpyBatchAsync(targets.data(), sources.data(), sizes.data(), nr, &attributes, &attributes_index, 1, &failed_index, stream);
+#endif
+            if (status == cudaErrorNotSupported) {
+                (void) cudaGetLastError();
+                staging.batch_supported = false;
+            } else {
+                CUDA_CHECK(status);
+                batched = true;
+                staging.batch_calls++;
+            }
+        }
+#endif
+        if (!batched) {
+            for (size_t i = 0; i < nr; ++i) {
+                CUDA_CHECK(cudaMemcpyAsync(targets[i], sources[i], sizes[i], cudaMemcpyHostToDevice, stream));
+            }
+        }
+        CUDA_CHECK(cudaEventRecord(slot.last, stream));
+        staging.submit_us += ggml_time_us() - submit_start;
+        staging.submissions += batched ? 1 : nr;
+        staging.bytes += packed;
+        staging.chunks += nr;
+        slot.pending = true;
+    }
+    return true;
+}
+
 static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
+    // Explicit mapped expert uploads can use this window. Borrowed tensors still cannot be copied by the scheduler.
+    if (ggml_cuda_moe_transfer.data && size >= 256 * 1024 && ggml_backend_is_borrowed_range(data, size) &&
+            ggml_backend_cuda_upload_moe_staged(backend, tensor, data, offset, size)) {
+        return;
+    }
     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
 }
 
@@ -3713,6 +4111,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
     ggml_cuda_set_device(cuda_ctx->device);
+    cuda_moe_kernel_for_graph = cuda_moe_kernel_preference.load(std::memory_order_relaxed);
 
     bool use_cuda_graph             = false;
     bool cuda_graph_update_required = false;
@@ -3724,6 +4123,12 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
 
     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
+    if (graph->moe_kernel_policy != cuda_moe_kernel_for_graph) {
+        graph->moe_kernel_policy = cuda_moe_kernel_for_graph;
+        graph->warmup_complete = false;
+        graph->uid = 0;
+    }
+
     if (graph->is_enabled()) {
         // graph->uid is set only for a compatible graph (see ggml_cuda_graph_update_required), so a reused graph needs no new check
         const bool graph_reused     = cgraph->uid != 0 && cgraph->uid == graph->uid;
@@ -5085,6 +5490,33 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
         return (void *)ggml_backend_cuda_comm_init_rank;
     }
 #endif // GGML_USE_NCCL
+    if (strcmp(name, "ggml_backend_cuda_set_moe_kernel_policy") == 0) {
+        return (void *)ggml_backend_cuda_set_moe_kernel_policy;
+    }
+    if (strcmp(name, "ggml_backend_cuda_set_moe_route_mask_policy") == 0) {
+        return (void *)ggml_backend_cuda_set_moe_route_mask_policy;
+    }
+    if (strcmp(name, "ggml_backend_moe_read_route_mask") == 0) {
+        return (void *)ggml_backend_cuda_moe_read_route_mask;
+    }
+    if (strcmp(name, "ggml_backend_begin_moe_staging") == 0) {
+        return (void *)ggml_backend_cuda_begin_moe_staging;
+    }
+    if (strcmp(name, "ggml_backend_begin_moe_staging_batched") == 0) {
+        return (void *)ggml_backend_cuda_begin_moe_staging_batched;
+    }
+    if (strcmp(name, "ggml_backend_set_moe_staging_copy") == 0) {
+        return (void *)ggml_backend_cuda_set_moe_staging_copy;
+    }
+    if (strcmp(name, "ggml_backend_end_moe_staging") == 0) {
+        return (void *)ggml_backend_cuda_end_moe_staging;
+    }
+    if (strcmp(name, "ggml_backend_upload_moe_staged") == 0) {
+        return (void *)ggml_backend_cuda_upload_moe_staged;
+    }
+    if (strcmp(name, "ggml_backend_upload_moe_ranges") == 0) {
+        return (void *)ggml_backend_cuda_upload_moe_ranges;
+    }
     if (strcmp(name, "ggml_backend_register_host_buffer") == 0) {
         return (void *)ggml_backend_cuda_register_host_buffer;
     }

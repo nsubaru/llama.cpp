@@ -219,6 +219,7 @@ struct llama_context {
     llama_memory_breakdown moe_cache_memory() const;
     llama_moe_cache_stats moe_cache_stats() const;
     uint64_t moe_cache_adaptive_bypasses() const;
+    uint64_t moe_device_route_masks() const { return copy_experts.device_masks; }
     void drop_moe_cache();
 
     //
@@ -431,7 +432,9 @@ private:
     struct copy_experts_info {
         const ggml_tensor *  ids = nullptr;
         std::vector<int32_t> ids_data;
+        std::vector<uint32_t> route_mask;
         std::vector<bool>    used;
+        uint64_t device_masks = 0;
 
         void reset() {
             ids = nullptr;

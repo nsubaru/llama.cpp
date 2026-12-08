@@ -853,7 +853,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     ggml_build_forward_expand(gf, mctx_idx->cpy_k(ctx0, packed, inp_kpool->k_idxs, il));
 
     // the raw keys and the persistent pooled slots, see llama_memory_hybrid_idx::mem_idx_stale
-    auto kpool_cache = mctx_hyb->get_kpool_access(ctx0, il, idx_dim);
+    auto kpool_cache = mctx_hyb->get_kpool_access(ctx0, il, idx_dim, sched, backend_cpu);
 
     // pool only the blocks this ubatch completes or regroups
     ggml_tensor * rows = kpool_cache.gather_key_gate(inp_kpool->new_pool_flat);
@@ -1457,8 +1457,15 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
     const int64_t hc      = hparams.dsv4_hc_mult;
     const int64_t hc_dim  = hc * n_embd;
 
-    ggml_tensor * key   = build_lora_mm(model.layers[il].ple_key,   emb);
-    ggml_tensor * value = build_lora_mm(model.layers[il].ple_value, emb);
+    // Batch independent single-token sequences on a separate axis. This keeps
+    // each BF16 projection on the same single-column path as private decode.
+    ggml_tensor * projection_input = emb;
+    if (ubatch.n_seq_tokens == 1 && ubatch.n_seqs > 1) {
+        projection_input = ggml_reshape_3d(ctx0, emb, emb->ne[0], 1, ubatch.n_seqs);
+    }
+
+    ggml_tensor * key   = build_lora_mm(model.layers[il].ple_key,   projection_input);
+    ggml_tensor * value = build_lora_mm(model.layers[il].ple_value, projection_input);
 
     // both norms group over one hc stream, with a [n_embd, hc] weight
     auto grouped_norm = [&](ggml_tensor * x, ggml_tensor * w) {
