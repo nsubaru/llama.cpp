@@ -3,6 +3,7 @@
 #include "ggml-cpp.h"
 
 #include <climits>
+#include <cstring>
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 struct ggml_cuda_batch_copy_descriptor {
@@ -50,33 +51,32 @@ static __global__ void ggml_cuda_batch_copy_kernel(const ggml_cuda_batch_copy_de
     }
 }
 
-struct ggml_cuda_batch_copy_mapping {
+struct ggml_cuda_batch_copy_staging {
     void * host = nullptr;
     unsigned char * device = nullptr;
 
-    ggml_cuda_batch_copy_mapping(void * host, size_t size) {
-        const cudaError_t err = cudaHostRegister(host, size, cudaHostRegisterMapped | cudaHostRegisterPortable);
+    ggml_cuda_batch_copy_staging(size_t size) {
+        const cudaError_t err = cudaHostAlloc(&host, size, cudaHostAllocMapped | cudaHostAllocPortable);
         if (err != cudaSuccess) {
             (void) cudaGetLastError();
-            GGML_LOG_DEBUG("%s: failed to register %.2f MiB of pinned memory: %s\n", __func__,
+            GGML_LOG_DEBUG("%s: failed to allocate %.2f MiB of pinned staging memory: %s\n", __func__,
                            size / 1024.0 / 1024.0, cudaGetErrorString(err));
             return;
         }
-        this->host = host;
         if (cudaHostGetDevicePointer((void **) &device, host, 0) != cudaSuccess) {
             (void) cudaGetLastError();
+            CUDA_CHECK(cudaFreeHost(host));
+            host = nullptr;
             device = nullptr;
-            return;
         }
     }
 
-    ggml_cuda_batch_copy_mapping(const ggml_cuda_batch_copy_mapping &) = delete;
-    ggml_cuda_batch_copy_mapping & operator=(const ggml_cuda_batch_copy_mapping &) = delete;
+    ggml_cuda_batch_copy_staging(const ggml_cuda_batch_copy_staging &) = delete;
+    ggml_cuda_batch_copy_staging & operator=(const ggml_cuda_batch_copy_staging &) = delete;
 
-    ~ggml_cuda_batch_copy_mapping() {
+    ~ggml_cuda_batch_copy_staging() {
         if (host) {
-            // Release only the registration acquired by this object.
-            CUDA_CHECK(cudaHostUnregister(host));
+            CUDA_CHECK(cudaFreeHost(host));
         }
     }
 };
@@ -144,13 +144,24 @@ static bool ggml_cuda_copy_tensor_n(int device, cudaMemcpyKind direction,
     if (end - begin > payload_bytes && end - begin - payload_bytes > payload_bytes) {
         return false;
     }
-    // Register and map the CPU span for direct kernel access.
-    ggml_cuda_batch_copy_mapping mapping((void *) begin, end - begin);
-    if (!mapping.host) {
+    // Never register caller-owned memory: another transfer may use the same pages.
+    constexpr size_t max_staging_bytes = 128 * 1024 * 1024;
+    if (end - begin > max_staging_bytes) {
         return false;
     }
+    ggml_cuda_batch_copy_staging staging(end - begin);
+    if (!staging.host) {
+        return false;
+    }
+    if (!to_host) {
+        for (size_t i = 0; i < n_tensors; ++i) {
+            if (sizes[i]) {
+                std::memcpy((char *) staging.host + ((uintptr_t) data[i] - begin), data[i], sizes[i]);
+            }
+        }
+    }
     // Reads selected for the kernel; zero means all reads use DMA.
-    size_t n_reads_kernel = mapping.device && n_reads_small >= min_batch_reads ? n_reads_small : 0;
+    size_t n_reads_kernel = staging.device && n_reads_small >= min_batch_reads ? n_reads_small : 0;
     // Keep descriptor storage alive until the final stream synchronization.
     constexpr size_t max_batch_descriptors = 128 * 1024;
     const size_t bytes = std::min(n_reads_kernel, max_batch_descriptors) * sizeof(ggml_cuda_batch_copy_descriptor);
@@ -176,7 +187,7 @@ static bool ggml_cuda_copy_tensor_n(int device, cudaMemcpyKind direction,
                 if (sizes[i] == 0 || sizes[i] > max_kernel_read_bytes) {
                     continue;
                 }
-                auto * host = mapping.device + ((uintptr_t) data[i] - begin);
+                auto * host = staging.device + ((uintptr_t) data[i] - begin);
                 auto * tensor = (unsigned char *) tensors[i]->data + offsets[i];
                 copies[count++] = {to_host ? tensor : host, to_host ? host : tensor, sizes[i]};
             }
@@ -192,16 +203,23 @@ static bool ggml_cuda_copy_tensor_n(int device, cudaMemcpyKind direction,
             }
         }
     }
-    // Keep the CPU span pinned for DMA too; overlapping destinations already declined above.
+    // Keep the owned staging span pinned for DMA too; overlapping destinations already declined above.
     for (size_t i = 0; i < n_tensors; ++i) {
         if (sizes[i] && (!n_reads_kernel || sizes[i] > max_kernel_read_bytes)) {
-            void * host = const_cast<void *>(data[i]);
+            void * host = (char *) staging.host + ((uintptr_t) data[i] - begin);
             void * tensor = (char *) tensors[i]->data + offsets[i];
             CUDA_CHECK(cudaMemcpyAsync(to_host ? host : tensor, to_host ? tensor : host, sizes[i], direction, cudaStreamPerThread));
         }
     }
-    // Wait for transfers before releasing the CPU mapping and descriptor buffers.
+    // Wait for transfers before reading back or releasing the staging and descriptor buffers.
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+    if (to_host) {
+        for (size_t i = 0; i < n_tensors; ++i) {
+            if (sizes[i]) {
+                std::memcpy(const_cast<void *>(data[i]), (const char *) staging.host + ((uintptr_t) data[i] - begin), sizes[i]);
+            }
+        }
+    }
     return true;
 #endif
 }
