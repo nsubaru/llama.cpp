@@ -91,6 +91,7 @@ extern "C" {
     // Marks externally owned storage for diagnostics without forbidding explicitly allowed transfers.
     GGML_API void ggml_backend_buffer_set_borrowed_storage(ggml_backend_buffer_t buffer);
     GGML_API void ggml_backend_buffer_set_borrowed_read_only(ggml_backend_buffer_t buffer);
+    GGML_API bool ggml_backend_buffer_is_borrowed_storage(ggml_backend_buffer_t buffer);
     GGML_API bool ggml_backend_tensor_is_borrowed_read_only(const struct ggml_tensor * tensor);
     // Tests overlap without accessing payload pages. Used to reject implicit host registration.
     GGML_API bool ggml_backend_is_borrowed_range(const void * data, size_t size);

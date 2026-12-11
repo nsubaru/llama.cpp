@@ -398,6 +398,12 @@ void ggml_backend_buffer_set_borrowed_read_only(ggml_backend_buffer_t buffer) {
     buffer->borrowed_storage = true;
 }
 
+bool ggml_backend_buffer_is_borrowed_storage(ggml_backend_buffer_t buffer) {
+    if (buffer == nullptr) return false;
+    std::lock_guard<std::mutex> guard(buffer_registry_mutex);
+    return buffer->borrowed_storage;
+}
+
 bool ggml_backend_tensor_is_borrowed_read_only(const struct ggml_tensor * tensor) {
     while (tensor->view_src != nullptr) {
         tensor = tensor->view_src;

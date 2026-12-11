@@ -28,6 +28,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cfloat>
+#include <climits>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -2091,6 +2092,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                     if (buf == nullptr) {
                         throw std::runtime_error(format("unable to allocate %s buffer", ggml_backend_buft_name(buft)));
                     }
+                    ggml_backend_buffer_set_borrowed_storage(buf);
                     bufs.emplace_back(buf);
                 }
             }
@@ -4186,6 +4188,75 @@ bool llama_model_is_diffusion(const llama_model * model) {
 
 const std::vector<std::pair<std::string, ggml_tensor *>> & llama_internal_get_tensor_map(const llama_model * model) {
     return model->tensors_by_name;
+}
+
+int32_t llama_model_get_tensor_allocations(const llama_model * model, llama_model_tensor_allocation * records,
+                                           size_t capacity, size_t record_size) {
+    if (model == nullptr || record_size != sizeof(llama_model_tensor_allocation) ||
+        model->tensors_by_name.size() > INT32_MAX) {
+        return -1;
+    }
+
+    const int32_t required = static_cast<int32_t>(model->tensors_by_name.size());
+    if (capacity < static_cast<size_t>(required)) return required;
+    if (required != 0 && records == nullptr) return -1;
+
+    std::map<ggml_backend_buffer_t, uint32_t> buffer_ids;
+    for (int32_t index = 0; index < required; ++index) {
+        const ggml_tensor * tensor = model->tensors_by_name[index].second;
+        const ggml_backend_buffer_t buffer = tensor->buffer;
+        llama_model_tensor_allocation & record = records[index];
+        record = {};
+        std::strncpy(record.tensor_name, tensor->name, sizeof(record.tensor_name) - 1);
+        record.tensor_bytes = ggml_nbytes(tensor);
+        record.buffer_offset = UINT64_MAX;
+
+        if (tensor->view_src != nullptr) {
+            record.flags |= LLAMA_MODEL_TENSOR_VIEW;
+            std::strncpy(record.view_source_name, tensor->view_src->name, sizeof(record.view_source_name) - 1);
+        }
+
+        if (buffer == nullptr) {
+            record.flags |= LLAMA_MODEL_TENSOR_NO_ALLOCATION;
+            continue;
+        }
+
+        const auto inserted = buffer_ids.emplace(buffer, static_cast<uint32_t>(buffer_ids.size() + 1));
+        record.buffer_id = inserted.first->second;
+        const ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(buffer);
+        const ggml_backend_dev_t device = ggml_backend_buft_get_device(buft);
+        const char * buffer_name = ggml_backend_buffer_name(buffer);
+        const char * device_name = device == nullptr ? nullptr : ggml_backend_dev_name(device);
+        if (buffer_name != nullptr) std::strncpy(record.buffer_name, buffer_name, sizeof(record.buffer_name) - 1);
+        if (device_name != nullptr) std::strncpy(record.device_name, device_name, sizeof(record.device_name) - 1);
+        record.tensor_alloc_bytes = ggml_backend_buffer_get_alloc_size(buffer, tensor);
+        record.buffer_bytes = ggml_backend_buffer_get_size(buffer);
+        record.buffer_alignment = ggml_backend_buffer_get_alignment(buffer);
+
+        const bool borrowed = ggml_backend_buffer_is_borrowed_storage(buffer);
+        record.resident_bytes = borrowed ? 0 : ggml_backend_buffer_get_resident_size(buffer);
+        if (borrowed) record.flags |= LLAMA_MODEL_TENSOR_BORROWED_STORAGE;
+        if (ggml_backend_tensor_is_borrowed_read_only(tensor)) record.flags |= LLAMA_MODEL_TENSOR_BORROWED_READ_ONLY;
+        if (ggml_backend_buffer_is_host(buffer)) record.flags |= LLAMA_MODEL_TENSOR_HOST_BUFFER;
+        if (record.buffer_bytes == 0) record.flags |= LLAMA_MODEL_TENSOR_NO_ALLOCATION;
+        if (device != nullptr) {
+            const auto type = ggml_backend_dev_type(device);
+            if (type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+                record.flags |= ggml_backend_buffer_is_host(buffer) ? LLAMA_MODEL_TENSOR_DEVICE_HOST_BUFFER : LLAMA_MODEL_TENSOR_GPU_DEVICE;
+            } else if (type == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                record.flags |= LLAMA_MODEL_TENSOR_CPU_DEVICE;
+            }
+        }
+
+        const uintptr_t base = reinterpret_cast<uintptr_t>(ggml_backend_buffer_get_base(buffer));
+        const uintptr_t data = reinterpret_cast<uintptr_t>(tensor->data);
+        if (base != 0 && data >= base && record.tensor_bytes <= record.buffer_bytes &&
+            data - base <= record.buffer_bytes - record.tensor_bytes) {
+            record.buffer_offset = data - base;
+        }
+    }
+
+    return required;
 }
 
 int32_t llama_model_n_expert(const struct llama_model * model) {

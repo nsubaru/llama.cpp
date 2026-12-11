@@ -652,6 +652,40 @@ extern "C" {
 
     LLAMA_API void llama_model_free(struct llama_model * model);
 
+    // Snapshot of model tensor placement after loading. Buffer IDs are local to one snapshot;
+    // count each unique buffer once. Resident bytes describe backend allocation, not WDDM residency.
+    enum llama_model_tensor_allocation_flag {
+        LLAMA_MODEL_TENSOR_BORROWED_STORAGE = 1u << 0,
+        LLAMA_MODEL_TENSOR_BORROWED_READ_ONLY = 1u << 1,
+        LLAMA_MODEL_TENSOR_HOST_BUFFER = 1u << 2,
+        LLAMA_MODEL_TENSOR_VIEW = 1u << 3,
+        LLAMA_MODEL_TENSOR_NO_ALLOCATION = 1u << 4,
+        LLAMA_MODEL_TENSOR_GPU_DEVICE = 1u << 5,
+        LLAMA_MODEL_TENSOR_DEVICE_HOST_BUFFER = 1u << 6, // pinning depends on the backend
+        LLAMA_MODEL_TENSOR_CPU_DEVICE = 1u << 7,
+    };
+
+    struct llama_model_tensor_allocation {
+        char tensor_name[128];
+        char view_source_name[128];
+        char buffer_name[96];
+        char device_name[96];
+        uint64_t tensor_bytes;
+        uint64_t tensor_alloc_bytes;
+        uint64_t buffer_bytes;
+        uint64_t resident_bytes;
+        uint64_t buffer_offset; // UINT64_MAX when no single buffer base/offset is available
+        uint64_t buffer_alignment;
+        uint32_t buffer_id;     // zero when the tensor has no buffer
+        uint32_t flags;
+    };
+
+    // Returns the required record count without writing when capacity is insufficient.
+    // Returns -1 for invalid arguments or a structure-size mismatch.
+    LLAMA_API int32_t llama_model_get_tensor_allocations(
+        const struct llama_model * model, struct llama_model_tensor_allocation * records,
+        size_t capacity, size_t record_size);
+
     LLAMA_API struct llama_context * llama_init_from_model(
                      struct llama_model * model,
             struct llama_context_params   params);
