@@ -1845,6 +1845,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     const int n_layer_all = hparams.n_layer_all;
     const int n_gpu_layers = this->n_gpu_layers();
 
+    ml.group_qwen4_dense_layers = params.experimental_group_qwen4_dense_layers && arch == LLM_ARCH_QWEN4EXP;
+
     const bool use_mmap_buffer = true;
 
     this->ml = &ml; // to be used by create_tensor() and load_arch_tensors()
@@ -3721,6 +3723,7 @@ llama_model_params llama_model_default_params() {
         /*.no_host                     =*/ false,
         /*.no_alloc                    =*/ false,
         /*.load_mtp                    =*/ false,
+        /*.experimental_group_qwen4_dense_layers =*/ false,
     };
 
     return result;

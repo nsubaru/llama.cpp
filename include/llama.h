@@ -365,6 +365,7 @@ extern "C" {
         bool no_host;         // bypass host buffer allowing extra buffers to be used
         bool no_alloc;        // only load metadata and simulate memory allocations
         bool load_mtp;        // whether to load MTP layers
+        bool experimental_group_qwen4_dense_layers; // allocate Qwen4 target-layer GPU weights in independent buffers
     };
 
     struct llama_sampler_seq_config {

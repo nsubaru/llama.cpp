@@ -1231,7 +1231,11 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     bool is_lazy = false;
 
     auto ctx_for_buft = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
-        const ctx_key key { buft, is_lazy };
+        ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+        const bool group_layer = group_qwen4_dense_layers && !is_lazy && tn.bid >= 0 &&
+            static_cast<uint32_t>(tn.bid) < hparams.n_layer() && dev != nullptr &&
+            ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU;
+        const ctx_key key { buft, is_lazy, group_layer ? tn.bid + 1 : 0 };
 
         auto it = ctx_map.find(key);
         if (it == ctx_map.end()) {
