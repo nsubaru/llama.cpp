@@ -195,6 +195,11 @@ struct moe_cache_lru {
         return std::exp2(-d/crf_half_life);
     }
 
+    // Score an eviction candidate without counting another use.
+    float decayed_crf(int32_t il, int32_t key) const {
+        return crf[key]*decay(clock[il] - last_use[key]);
+    }
+
     // an unused key gets 1 because crf[key] is 0 prior to first use
     // fma rounds the same on the host and on the device, a separate multiply and add may or may not be contracted
     void use(int32_t il, int32_t key) {
