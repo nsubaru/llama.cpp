@@ -698,6 +698,9 @@ static llama_model * mtmd_owned_llama_load(const char * fname, ggml_backend_dev_
         mparams.devices      = devs.data();
         mparams.n_gpu_layers = -1;
     } else {
+        // Zero weight layers alone still permits CUDA scratch buffers in the nested context.
+        devs = { nullptr };
+        mparams.devices      = devs.data();
         mparams.n_gpu_layers = 0;
     }
     llama_model * model = llama_model_init_from_user(gdst, mtmd_owned_llama_set_tensor_data, &src, mparams);
