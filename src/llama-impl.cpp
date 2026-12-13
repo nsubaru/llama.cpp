@@ -8,8 +8,10 @@
 #include <algorithm>
 #include <cinttypes>
 #include <climits>
+#include <cstdlib>
 #include <cstdarg>
 #include <cstring>
+#include <string>
 #include <vector>
 
 struct llama_logger_state {
@@ -28,15 +30,53 @@ void llama_prefetch_rows(const ggml_tensor * tensor, const int32_t * rows, size_
 
     const size_t row_bytes = ggml_row_size(tensor->type, tensor->ne[0]);
     const auto * base = (const char *) tensor->data;
+    const size_t input_rows = n_rows;
+    static const bool profile = getenv("LLAMA_PREFETCH_ROWS_PROFILE") != nullptr;
+    static const bool deduplicate = getenv("LLAMA_PREFETCH_DEDUP_ROWS") != nullptr;
+    static const bool trace_rows = getenv("LLAMA_PREFETCH_ROWS_TRACE") != nullptr;
+    const int64_t start_us = profile ? ggml_time_us() : 0;
+    std::vector<int32_t> sorted_rows;
+    if (profile || deduplicate) {
+        sorted_rows.assign(rows, rows + n_rows);
+        std::sort(sorted_rows.begin(), sorted_rows.end());
+        sorted_rows.erase(std::unique(sorted_rows.begin(), sorted_rows.end()), sorted_rows.end());
+    }
+    const int64_t analysis_us = profile ? ggml_time_us() - start_us : 0;
+
+    if (trace_rows) {
+        std::string ordered;
+        ordered.reserve(input_rows * 12);
+        for (size_t i = 0; i < input_rows; ++i) {
+            if (i != 0) {
+                ordered.push_back(',');
+            }
+            ordered += std::to_string(rows[i]);
+        }
+        LLAMA_LOG_INFO("PREFETCH_ROWS_ORDER tensor=%s rows=%zu ids=%s\n", tensor->name, input_rows, ordered.c_str());
+    }
+
+    if (deduplicate) {
+        rows = sorted_rows.data();
+        n_rows = sorted_rows.size();
+    }
 
     std::vector<llama_memory_range> mr;
     mr.reserve(n_rows);
+    const int64_t range_start_us = profile ? ggml_time_us() : 0;
     for (size_t i = 0; i < n_rows; ++i) {
         GGML_ASSERT(rows[i] >= 0 && rows[i] < tensor->ne[1]);
         mr.push_back({ base + (size_t) rows[i] * tensor->nb[1], row_bytes });
     }
+    const int64_t range_us = profile ? ggml_time_us() - range_start_us : 0;
 
-    llama_prefetch(std::move(mr));
+    const int64_t prefetch_start_us = profile ? ggml_time_us() : 0;
+    llama_prefetch_stats stats;
+    llama_prefetch(std::move(mr), profile ? &stats : nullptr);
+    if (profile) {
+        LLAMA_LOG_INFO("PREFETCH_ROWS_PROFILE tensor=%s input_rows=%zu unique_rows=%zu submitted_rows=%zu row_bytes=%zu merged_ranges=%zu merged_bytes=%zu analysis_us=%lld ranges_us=%lld prefetch_us=%lld\n",
+                tensor->name, input_rows, sorted_rows.size(), n_rows, row_bytes, stats.merged_ranges, stats.merged_bytes,
+                (long long) analysis_us, (long long) range_us, (long long) (ggml_time_us() - prefetch_start_us));
+    }
 }
 
 time_meas::time_meas(int64_t & t_acc, bool disable) : t_start_us(disable ? -1 : ggml_time_us()), t_acc(t_acc) {}

@@ -30,7 +30,8 @@ llama_memory_hybrid::llama_memory_hybrid(
                      bool   unified,
                             /* layer filters */
     const layer_filter_cb & filter_attn,
-    const layer_filter_cb & filter_recr, const llama_memory_params & allocation) :
+    const layer_filter_cb & filter_recr, const llama_memory_params & allocation,
+    std::optional<bool> offload_attn, std::optional<bool> offload_recr) :
     hparams(model.hparams),
     mem_attn(new llama_kv_cache(
         model,
@@ -39,7 +40,7 @@ llama_memory_hybrid::llama_memory_hybrid(
         type_k,
         type_v,
         v_trans,
-        offload,
+        offload_attn.value_or(offload),
         unified,
         kv_size,
         n_seq_max,
@@ -57,7 +58,7 @@ llama_memory_hybrid::llama_memory_hybrid(
         no_alloc,
         type_r,
         type_s,
-        offload,
+        offload_recr.value_or(offload),
         rs_size,
         n_seq_max,
         n_rs_seq,

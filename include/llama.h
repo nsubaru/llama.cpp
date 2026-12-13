@@ -411,6 +411,9 @@ extern "C" {
         size_t moe_cache_size;      // device cache in bytes for the experts kept in host memory, split among the devices like the layers, 0 = disabled [EXPERIMENTAL]
         uint32_t moe_cache_slots;     // maximum cached experts across devices, 0 uses only the byte budget [EXPERIMENTAL]
         float  moe_cache_cpu_share; // share of the MoE cache misses computed on the CPU instead of uploaded, 0 = all uploaded [EXPERIMENTAL]
+        uint32_t qsa_compact_prefill_max_tokens; // maximum compact QSA prefill batch, zero uses the default eight
+        uint32_t qsa_kv_cache_max_mib; // virtual upper bound for optional QSA GPU decode residency, zero disables it
+        uint32_t qsa_tail_max_tokens;   // virtual upper bound for separately admitted persistent QSA GPU writable rows
 
         // Abort callback
         // if it returns true, execution of llama_decode() will be aborted
@@ -429,6 +432,13 @@ extern "C" {
         bool kv_unified;  // use a unified buffer across the input sequences when computing the attention
                           // try to disable when n_seq_max > 1 for improved performance when the sequences do not share a large prefix
                           // ref: https://github.com/ggml-org/llama.cpp/pull/14363
+        bool qsa_compact;          // use selected quantized K/V rows for Qwen4 QSA decode and verification [EXPERIMENTAL]
+        bool qsa_attention_kv_cpu; // place Qwen4 attention K/V on CPU; indexer and recurrent caches follow offload_kqv [EXPERIMENTAL]
+        bool qsa_prefill_shared;   // reserve one GPU QSA attention-layer workspace instead of ten historical layers
+        bool qsa_prefill_deferred; // leave that workspace uncommitted until an admitted prefill activates it
+        bool qsa_prefill_masked;   // stream a contiguous layer for large masked prefill
+        bool qsa_prefill_adaptive; // choose compact full-layer or selected-union delivery from measured callback costs
+        bool qsa_gpu_tail;         // use freshly quantized GPU K/V directly for selected QSA rows before host publication
 
         // [EXPERIMENTAL]
         // backend sampler chain configuration (make sure the caller keeps the sampler chains alive)

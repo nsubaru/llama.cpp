@@ -101,6 +101,44 @@ static __global__ void k_get_rows_float(
     }
 }
 
+static __global__ void k_get_rows_q4_0_bytes(
+        const uint8_t * __restrict__ src0, const int32_t * __restrict__ src1, uint8_t * __restrict__ dst,
+        int64_t row_bytes, int64_t ne11, uint3 ne12_fdv,
+        size_t nb01, size_t nb02, size_t nb03,
+        size_t s10, size_t s11, size_t s12,
+        size_t nb1, size_t nb2, size_t nb3) {
+    ggml_cuda_pdl_sync();
+    for (int64_t z = blockIdx.z; z < ne11*(int64_t) ne12_fdv.z; z += gridDim.z) {
+        const int32_t i10 = blockIdx.x;
+        const uint2 dm = fast_div_modulo((uint32_t) z, ne12_fdv);
+        const int32_t i11 = dm.x;
+        const int32_t i12 = dm.y;
+        const int32_t i01 = src1[i10*s10 + i11*s11 + i12*s12];
+        const uint8_t * src_row = src0 + i01*nb01 + i11*nb02 + i12*nb03;
+        uint8_t * dst_row = dst + i10*nb1 + i11*nb2 + i12*nb3;
+        for (int64_t byte = blockIdx.y*blockDim.x + threadIdx.x; byte < row_bytes; byte += gridDim.y*blockDim.x) {
+            dst_row[byte] = src_row[byte];
+        }
+    }
+}
+
+static void get_rows_cuda_q4_0_bytes(
+        const void * src0_d, const int32_t * src1_d, void * dst_d,
+        int64_t ne00, size_t nb01, size_t nb02, size_t nb03,
+        int64_t ne10, int64_t ne11, int64_t ne12, size_t nb10, size_t nb11, size_t nb12,
+        size_t nb1, size_t nb2, size_t nb3, cudaStream_t stream) {
+    const int64_t row_bytes = ggml_row_size(GGML_TYPE_Q4_0, ne00);
+    const dim3 block_dims(CUDA_GET_ROWS_BLOCK_SIZE, 1, 1);
+    const dim3 block_nums(ne10, MIN((row_bytes + CUDA_GET_ROWS_BLOCK_SIZE - 1)/CUDA_GET_ROWS_BLOCK_SIZE, UINT16_MAX),
+            MIN(ne11*ne12, UINT16_MAX));
+    GGML_ASSERT(ne12 > 0 && ne11 <= std::numeric_limits<uint32_t>::max()/ne12);
+    const uint3 ne12_fdv = init_fastdiv_values(ne12);
+    const ggml_cuda_kernel_launch_params launch_params = { block_nums, block_dims, 0, stream };
+    ggml_cuda_kernel_launch(k_get_rows_q4_0_bytes, launch_params, (const uint8_t *) src0_d, src1_d,
+            (uint8_t *) dst_d, row_bytes, ne11, ne12_fdv, nb01, nb02, nb03,
+            nb10/sizeof(int32_t), nb11/sizeof(int32_t), nb12/sizeof(int32_t), nb1, nb2, nb3);
+}
+
 template<typename dst_t>
 static __global__ void k_get_rows_float_vec(
         const dst_t * src0_ptr, const int32_t * src1_ptr, dst_t * dst_ptr,
@@ -420,6 +458,11 @@ void get_rows_cuda(
         size_t nb1, size_t nb2, size_t nb3,
         cudaStream_t stream) {
     switch (dst_type) {
+        case GGML_TYPE_Q4_0:
+            GGML_ASSERT(src0_type == GGML_TYPE_Q4_0);
+            get_rows_cuda_q4_0_bytes(src0_d, src1_d, dst_d,
+                ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
+            break;
         case GGML_TYPE_F32:
             ggml_cuda_get_rows_switch_src0_type(src0_d, src0_type, src1_d, (float *) dst_d,
                 ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);

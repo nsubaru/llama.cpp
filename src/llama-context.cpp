@@ -8,6 +8,7 @@
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-memory.h"
+#include "llama-memory-hybrid-idx.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
@@ -18,6 +19,7 @@
 #include <algorithm>
 #include <cinttypes>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -315,6 +317,18 @@ llama_context::llama_context(
     // only the indexer models build this mask, skip the probe for the others
     cparams.fused_top_k_mask = true;
     cparams.auto_ftkm        = hparams.indexer_top_k > 0;
+    const char * qsa_compact = getenv("LLAMA_QSA_COMPACT");
+    cparams.qsa_compact      = params.qsa_compact || (qsa_compact != nullptr && atoi(qsa_compact) != 0);
+    const char * qsa_attn_cpu = getenv("LLAMA_QSA_ATTENTION_KV_CPU");
+    cparams.qsa_attn_cpu     = params.qsa_attention_kv_cpu || (qsa_attn_cpu != nullptr && atoi(qsa_attn_cpu) != 0);
+    cparams.qsa_prefill_shared = params.qsa_prefill_shared;
+    cparams.qsa_prefill_deferred = params.qsa_prefill_deferred;
+    cparams.qsa_prefill_masked = params.qsa_prefill_masked;
+    cparams.qsa_prefill_adaptive = params.qsa_prefill_adaptive;
+    cparams.qsa_gpu_tail = params.qsa_gpu_tail;
+    cparams.qsa_compact_prefill_max_tokens = params.qsa_compact_prefill_max_tokens;
+    cparams.qsa_kv_cache_max_mib = params.qsa_kv_cache_max_mib;
+    cparams.qsa_tail_max_tokens = params.qsa_tail_max_tokens;
 
     // with causal attention, the batch size is limited by the context size
     cparams.n_batch = cparams.causal_attn ? std::min(cparams.n_ctx, params.n_batch) : params.n_batch;
@@ -535,6 +549,12 @@ llama_context::llama_context(
             /*.mem_other =*/ llama_get_memory(cparams.ctx_other),
             /*.n_ctx_initial =*/ params.n_ctx_initial ? cparams.n_ctx_allocated : 0,
             /*.n_ctx_max =*/ cparams.n_ctx_seq,
+            /*.qsa_prefill_shared =*/ cparams.qsa_prefill_shared,
+            /*.qsa_prefill_deferred =*/ cparams.qsa_prefill_deferred,
+            /*.qsa_prefill_masked =*/ cparams.qsa_prefill_masked,
+            /*.qsa_prefill_adaptive =*/ cparams.qsa_prefill_adaptive,
+            /*.qsa_kv_cache_max_mib =*/ cparams.qsa_kv_cache_max_mib,
+            /*.qsa_tail_max_tokens =*/ cparams.qsa_tail_max_tokens,
             /*.caches =*/ &kv_caches,
             /*.no_alloc  =*/ model.no_alloc(),
         };
@@ -634,6 +654,7 @@ llama_context::llama_context(
 llama_context::~llama_context() {
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
+    release_dense_stream_stages();
 
     // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
     if (!model.no_alloc() && !opt_ctx) {
@@ -775,6 +796,7 @@ void llama_context::sched_new(const sched_params & params) {
             backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload));
 
     ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
+    ggml_backend_sched_set_host_weight_layer_grouping(sched.get(), model.arch == LLM_ARCH_QWEN4EXP && model.groups_qwen4_dense_layers());
     ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
 
     sched_params_cur = params;
@@ -1001,6 +1023,10 @@ llama_memory_breakdown llama_context::plan_capacity(uint32_t capacity) {
         for (const auto & item : cache->memory_breakdown()) result[item.first].context -= item.second;
         for (const auto & item : cache->capacity_plan(capacity)) result[item.first].context += item.second;
     }
+    if (auto * idx = dynamic_cast<llama_memory_hybrid_idx *>(memory.get()); idx && idx->has_qsa_prefill_workspace()) {
+        for (const auto & item : idx->qsa_prefill_workspace_current()) result[item.first].context -= item.second;
+        for (const auto & item : idx->qsa_prefill_workspace_plan(capacity)) result[item.first].context += item.second;
+    }
 
     // Planning owns separate graph metadata. It must neither allocate payload buffers nor
     // replace the scheduler and reusable graphs belonging to the live context.
@@ -1009,11 +1035,13 @@ llama_memory_breakdown llama_context::plan_capacity(uint32_t capacity) {
     const auto previous_scratch = cpu_work_exp_size;
     const auto previous_outputs = n_outputs;
     const auto previous_active = gf_res_prev_active;
+    const auto previous_sched_params = sched_params_cur;
     auto previous_sched = std::move(sched);
     auto previous_reserve = std::move(gf_res_reserve);
     auto previous_graphs = std::move(gf_res_prev);
     auto restore = [&] {
         sched = std::move(previous_sched);
+        sched_params_cur = previous_sched_params;
         gf_res_reserve = std::move(previous_reserve);
         gf_res_prev = std::move(previous_graphs);
         gf_res_prev_active = previous_active;
@@ -1030,8 +1058,9 @@ llama_memory_breakdown llama_context::plan_capacity(uint32_t capacity) {
         const auto n_tokens = std::min(capacity, cparams.n_ubatch);
         const auto max_nodes = graph_max_nodes();
         gf_res_reserve.reset(new llm_graph_result(max_nodes));
-        sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
-                max_nodes, cparams.pipeline_parallel, cparams.op_offload));
+        // Use the live split configuration, including host weight layer grouping.
+        // A default scheduler can underestimate the grouped graph's copy arena.
+        sched_new({max_nodes, cparams.pipeline_parallel, cparams.op_offload});
         if (!sched) throw std::runtime_error("could not create context planning scheduler");
         backend_buf_exp_size.assign(backend_ptrs.size(), 0);
         cpu_work_exp_size = 0;
@@ -1059,6 +1088,13 @@ bool llama_context::set_capacity(uint32_t capacity) {
     if (!dynamic_capacity) return false;
     for (auto * cache : kv_caches) if (!cache->can_commit_capacity(capacity)) return false;
     synchronize();
+    auto * idx = dynamic_cast<llama_memory_hybrid_idx *>(memory.get());
+    const bool workspace_active = idx && idx->has_qsa_prefill_workspace();
+    if (idx) {
+        idx->qsa_tail_publish_all();
+        idx->qsa_tail_invalidate();
+        idx->qsa_cache_invalidate();
+    }
     const auto previous = cparams.n_ctx_allocated;
     const auto previous_scratch = cpu_work_exp_size;
     bool replacing_compute = false;
@@ -1067,6 +1103,9 @@ bool llama_context::set_capacity(uint32_t capacity) {
         if (replacing_compute) sched.reset();
         for (auto * cache : kv_caches) {
             if (!cache->commit_capacity(previous)) throw std::runtime_error("could not restore previous context backing");
+        }
+        if (workspace_active && !idx->qsa_prefill_workspace_resize(previous)) {
+            throw std::runtime_error("could not restore previous QSA prefill workspace backing");
         }
         cparams.n_ctx_allocated = previous;
         cpu_work_exp_size = previous_scratch;
@@ -1080,6 +1119,7 @@ bool llama_context::set_capacity(uint32_t capacity) {
         for (auto * cache : kv_caches) {
             if (!cache->commit_capacity(capacity)) { rollback(); return false; }
         }
+        if (workspace_active && !idx->qsa_prefill_workspace_resize(capacity)) { rollback(); return false; }
         cparams.n_ctx_allocated = capacity;
         cpu_work_exp_size = 0;
         backend_buf_exp_size.assign(backend_ptrs.size(), 0);
@@ -1097,6 +1137,407 @@ bool llama_context::set_capacity(uint32_t capacity) {
 uint32_t llama_n_ctx_allocated(const llama_context * ctx) { return ctx->n_ctx_allocated(); }
 bool llama_set_n_ctx_allocated(llama_context * ctx, uint32_t capacity) { return ctx->set_capacity(capacity); }
 llama_memory_breakdown llama_plan_context_capacity(llama_context * ctx, uint32_t capacity) { return ctx->plan_capacity(capacity); }
+
+llama_memory_breakdown llama_context::plan_qsa_cache(uint32_t budget_mib) {
+    synchronize();
+    auto result = llama_get_memory_breakdown(this);
+    auto * idx = dynamic_cast<llama_memory_hybrid_idx *>(memory.get());
+    if (!idx) {
+        if (budget_mib != 0) {
+            throw std::runtime_error("context has no QSA GPU KV cache");
+        }
+        return result;
+    }
+    for (const auto & item : idx->qsa_cache_current()) {
+        result[item.first].context -= item.second;
+    }
+    for (const auto & item : idx->qsa_cache_plan(budget_mib)) {
+        result[item.first].context += item.second;
+    }
+    return result;
+}
+
+bool llama_context::set_qsa_cache(uint32_t budget_mib) {
+    auto * idx = dynamic_cast<llama_memory_hybrid_idx *>(memory.get());
+    if (!idx) {
+        return budget_mib == 0;
+    }
+    synchronize();
+    try {
+        if (!idx->qsa_cache_resize(budget_mib)) {
+            return false;
+        }
+        ggml_backend_sched_reset(sched.get());
+        gf_res_prev_active = nullptr;
+        for (auto & result : gf_res_prev) {
+            result->reset();
+        }
+        return true;
+    } catch (const std::exception & error) {
+        LLAMA_LOG_ERROR("%s: %s\n", __func__, error.what());
+        return false;
+    }
+}
+
+llama_memory_breakdown llama_plan_qsa_cache(struct llama_context * ctx, uint32_t budget_mib) { return ctx->plan_qsa_cache(budget_mib); }
+bool llama_set_qsa_cache(struct llama_context * ctx, uint32_t budget_mib) { return ctx->set_qsa_cache(budget_mib); }
+
+llama_memory_breakdown llama_context::qsa_prefill_workspace_memory() const {
+    llama_memory_breakdown result;
+    if (const auto * idx = dynamic_cast<const llama_memory_hybrid_idx *>(memory.get())) {
+        for (const auto & item : idx->qsa_prefill_workspace_current()) result[item.first].context += item.second;
+    }
+    return result;
+}
+
+llama_memory_breakdown llama_context::plan_qsa_prefill_workspace(uint32_t capacity) {
+    if (capacity != 0 && capacity != cparams.n_ctx_allocated) {
+        throw std::runtime_error("QSA prefill workspace must be released or match allocated context capacity");
+    }
+    synchronize();
+    llama_memory_breakdown result;
+    if (auto * idx = dynamic_cast<llama_memory_hybrid_idx *>(memory.get())) {
+        for (const auto & item : idx->qsa_prefill_workspace_plan(capacity)) result[item.first].context += item.second;
+    } else if (capacity != 0) {
+        throw std::runtime_error("context has no QSA prefill workspace");
+    }
+    return result;
+}
+
+bool llama_context::set_qsa_prefill_workspace(uint32_t capacity) {
+    if (capacity != 0 && capacity != cparams.n_ctx_allocated) return false;
+    auto * idx = dynamic_cast<llama_memory_hybrid_idx *>(memory.get());
+    if (!idx) return capacity == 0;
+    synchronize();
+    try {
+        if (!idx->qsa_prefill_workspace_resize(capacity)) return false;
+        ggml_backend_sched_reset(sched.get());
+        gf_res_prev_active = nullptr;
+        for (auto & result : gf_res_prev) result->reset();
+        return true;
+    } catch (const std::exception & error) {
+        LLAMA_LOG_ERROR("%s: %s\n", __func__, error.what());
+        return false;
+    }
+}
+
+llama_memory_breakdown llama_get_qsa_prefill_workspace_memory(const struct llama_context * ctx) {
+    return ctx->qsa_prefill_workspace_memory();
+}
+llama_memory_breakdown llama_plan_qsa_prefill_workspace(struct llama_context * ctx, uint32_t capacity) {
+    return ctx->plan_qsa_prefill_workspace(capacity);
+}
+bool llama_set_qsa_prefill_workspace(struct llama_context * ctx, uint32_t capacity) {
+    return ctx->set_qsa_prefill_workspace(capacity);
+}
+
+struct llama_dense_bank {
+    std::shared_ptr<const uint8_t> identity;
+    ggml_backend_buffer_ptr buffer;
+    llama_dense_bank_plan plan;
+};
+
+llama_dense_bank_plan llama_context::plan_dense_bank(uint32_t layers) {
+    if (!model.dense_bank_identity || layers == 0 || layers > model.hparams.n_layer()) {
+        return {};
+    }
+    prepare_dense_stream_ranges();
+    llama_dense_bank_plan plan;
+    plan.host_bytes = sizeof(llama_dense_bank);
+    plan.layers = layers;
+    for (uint32_t il = 0; il < layers; ++il) {
+        const auto & range = dense_stream_ranges[il];
+        const auto dev = model.dev_layer(il);
+        if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU ||
+                (plan.device && plan.device != dev) || !range.workspace_bytes || range.workspace_bytes > 128ull*1024*1024) {
+            return {};
+        }
+        plan.device = dev;
+        plan.gpu_bytes = range.bank_offset + range.workspace_bytes;
+        for (const auto & segment : range.segments) {
+            plan.source_bytes += segment.end - segment.begin;
+        }
+    }
+    return plan;
+}
+
+llama_dense_bank_ptr llama_context::create_dense_bank(const llama_dense_bank_plan & admitted,
+        ggml_abort_callback cancelled, void * user_data) {
+    const auto plan = plan_dense_bank(admitted.layers);
+    if (!plan.device || plan.device != admitted.device || plan.gpu_bytes != admitted.gpu_bytes ||
+            plan.host_bytes != admitted.host_bytes || plan.source_bytes != admitted.source_bytes) {
+        return {};
+    }
+    auto * backend = backend_from_dev(plan.device);
+    if (!backend || (cancelled && cancelled(user_data))) {
+        return {};
+    }
+    synchronize();
+    auto bank = std::make_shared<llama_dense_bank>();
+    bank->identity = model.dense_bank_identity;
+    bank->plan = plan;
+    bank->buffer.reset(ggml_backend_alloc_buffer(backend, plan.gpu_bytes));
+    if (!bank->buffer || ggml_backend_buffer_get_resident_size(bank->buffer.get()) != plan.gpu_bytes ||
+            ggml_backend_buffer_get_size(bank->buffer.get()) != plan.gpu_bytes) {
+        return {};
+    }
+    const bool pinned = dense_stream_backend == backend && !dense_stream_stages.empty();
+    // The bank and the context's two stages must survive even a cancelled or failed upload.
+    struct drain_uploads {
+        ggml_backend_t backend;
+        ~drain_uploads() { ggml_backend_synchronize(backend); }
+    } drain { backend };
+    const int64_t start = ggml_time_us();
+    const auto pack = dense_stream_pack_us;
+    const auto wait = dense_stream_stage_wait_us;
+    const auto submit = dense_stream_submit_us;
+    for (uint32_t il = 0; il < plan.layers; ++il) {
+        const auto & range = dense_stream_ranges[il];
+        for (const auto & segment : range.segments) {
+            if (cancelled && cancelled(user_data)) {
+                return {};
+            }
+            upload_dense_range(backend, bank->buffer.get(), range.bank_offset + segment.offset,
+                    (const void *) segment.begin, segment.end - segment.begin, pinned);
+        }
+    }
+    ggml_backend_synchronize(backend);
+    if (cancelled && cancelled(user_data)) {
+        return {};
+    }
+    LLAMA_LOG_INFO("DENSE_BANK layers=%u gpu_bytes=%zu source_bytes=%zu pinned=%d pack_us=%lld stage_wait_us=%lld submit_us=%lld completed_us=%lld\n",
+            plan.layers, plan.gpu_bytes, plan.source_bytes, int(pinned), (long long) (dense_stream_pack_us - pack),
+            (long long) (dense_stream_stage_wait_us - wait), (long long) (dense_stream_submit_us - submit),
+            (long long) (ggml_time_us() - start));
+    return bank;
+}
+
+bool llama_context::bind_dense_bank(const llama_dense_bank_ptr & bank) {
+    if (bank == dense_bank) {
+        return true;
+    }
+    if (bank && (bank->identity != model.dense_bank_identity || !backend_from_dev(bank->plan.device))) {
+        return false;
+    }
+    if (bank) {
+        prepare_dense_stream_ranges();
+    }
+    // Only the scheduler copy callback reads this handle. Captured operations
+    // still reference the same scheduler-owned destinations after a switch.
+    synchronize();
+    dense_bank = bank;
+    return true;
+}
+
+llama_dense_bank_plan llama_plan_dense_bank(llama_context * ctx, uint32_t layers) {
+    return ctx->plan_dense_bank(layers);
+}
+
+llama_dense_bank_ptr llama_create_dense_bank(llama_context * ctx, const llama_dense_bank_plan & admitted,
+        ggml_abort_callback cancelled, void * user_data) {
+    try {
+        return ctx->create_dense_bank(admitted, cancelled, user_data);
+    } catch (const std::exception & ex) {
+        LLAMA_LOG_ERROR("%s: %s\n", __func__, ex.what());
+        return {};
+    }
+}
+
+bool llama_bind_dense_bank(llama_context * ctx, const llama_dense_bank_ptr & bank) {
+    return ctx->bind_dense_bank(bank);
+}
+
+size_t llama_dense_bank_resident_bytes(const llama_dense_bank_ptr & bank) {
+    return bank ? ggml_backend_buffer_get_resident_size(bank->buffer.get()) : 0;
+}
+
+llama_memory_breakdown llama_context::dense_stream_workspace_memory() const {
+    llama_memory_breakdown result;
+    if (dense_stream_workspace) {
+        auto * type = ggml_backend_buffer_get_type(dense_stream_workspace.get());
+        result[type].context += ggml_backend_buffer_get_size(dense_stream_workspace.get());
+    }
+    for (const auto & stage : dense_stream_stages) {
+        if (stage.buffer) {
+            auto * type = ggml_backend_buffer_get_type(stage.buffer.get());
+            result[type].context += ggml_backend_buffer_get_size(stage.buffer.get());
+        }
+    }
+    return result;
+}
+
+llama_memory_breakdown llama_context::plan_dense_stream_workspace(bool pinned) {
+    llama_memory_breakdown result;
+    if (!model.groups_qwen4_dense_layers()) {
+        return result;
+    }
+    prepare_dense_stream_ranges();
+    size_t maximum_span = 0;
+    ggml_backend_dev_t device = nullptr;
+    for (size_t il = 0; il < dense_stream_ranges.size(); ++il) {
+        if (dense_stream_ranges[il].workspace_bytes == 0) {
+            continue;
+        }
+        maximum_span = std::max(maximum_span, dense_stream_ranges[il].workspace_bytes);
+        ggml_backend_dev_t layer_device = model.dev_layer((int) il);
+        if (ggml_backend_dev_type(layer_device) != GGML_BACKEND_DEVICE_TYPE_GPU || (device && device != layer_device)) {
+            return {};
+        }
+        device = layer_device;
+    }
+    if (!device || maximum_span == 0 || maximum_span > 128ull*1024ull*1024ull) {
+        return {};
+    }
+    result[ggml_backend_dev_buffer_type(device)].context = maximum_span;
+    if (pinned) {
+        auto * host_type = ggml_backend_dev_host_buffer_type(device);
+        if (!host_type || host_type == ggml_backend_cpu_buffer_type()) {
+            return {};
+        }
+        result[host_type].context = 32ull*1024ull*1024ull;
+    }
+    return result;
+}
+
+bool llama_context::set_dense_stream_workspace(bool enabled, bool pinned) {
+    const bool previously_managed = dense_stream_admission_managed;
+    dense_stream_admission_managed = true;
+    if (!enabled) {
+        synchronize();
+        release_dense_stream_stages();
+        dense_stream_workspace.reset();
+        dense_stream_backend = nullptr;
+        dense_stream_loaded_layer = -1;
+        dense_stream_loaded_segments.clear();
+        dense_stream_pinned_requested = false;
+        dense_stream_pinned_unavailable = false;
+        ggml_backend_sched_reset(sched.get());
+        gf_res_prev_active = nullptr;
+        for (auto & result : gf_res_prev) {
+            result->reset();
+        }
+        return true;
+    }
+    if (dense_stream_workspace) {
+        if (previously_managed && dense_stream_pinned_requested == pinned) {
+            return true;
+        }
+        set_dense_stream_workspace(false, false);
+    }
+    const auto plan = plan_dense_stream_workspace(pinned);
+    if (plan.empty()) {
+        return false;
+    }
+    ggml_backend_dev_t device = nullptr;
+    for (const auto & item : plan) {
+        if (!ggml_backend_buft_is_host(item.first)) {
+            device = ggml_backend_buft_get_device(item.first);
+            break;
+        }
+    }
+    ggml_backend_t backend = backend_from_dev(device);
+    if (!backend) {
+        return false;
+    }
+    dense_stream_pinned_requested = pinned;
+    if (!allocate_dense_stream_workspace(backend, pinned)) {
+        set_dense_stream_workspace(false, false);
+        return false;
+    }
+    return true;
+}
+
+llama_memory_breakdown llama_get_dense_stream_workspace_memory(const struct llama_context * ctx) {
+    return ctx->dense_stream_workspace_memory();
+}
+llama_memory_breakdown llama_plan_dense_stream_workspace(struct llama_context * ctx, bool pinned) {
+    return ctx->plan_dense_stream_workspace(pinned);
+}
+bool llama_set_dense_stream_workspace(struct llama_context * ctx, bool enabled, bool pinned) {
+    return ctx->set_dense_stream_workspace(enabled, pinned);
+}
+
+llama_memory_breakdown llama_context::qsa_tail_memory() const {
+    llama_memory_breakdown result;
+    if (const auto * idx = dynamic_cast<const llama_memory_hybrid_idx *>(memory.get())) {
+        for (const auto & item : idx->qsa_tail_current()) result[item.first].context += item.second;
+    }
+    return result;
+}
+
+llama_memory_breakdown llama_context::plan_qsa_tail(uint32_t capacity) {
+    synchronize();
+    llama_memory_breakdown result;
+    if (auto * idx = dynamic_cast<llama_memory_hybrid_idx *>(memory.get())) {
+        for (const auto & item : idx->qsa_tail_plan(capacity)) result[item.first].context += item.second;
+    } else if (capacity) {
+        throw std::runtime_error("context has no QSA GPU writable tail");
+    }
+    return result;
+}
+
+bool llama_context::set_qsa_tail(uint32_t capacity) {
+    auto * idx = dynamic_cast<llama_memory_hybrid_idx *>(memory.get());
+    if (!idx) return capacity == 0;
+    synchronize();
+    try {
+        if (!idx->qsa_tail_resize(capacity)) return false;
+        ggml_backend_sched_reset(sched.get());
+        gf_res_prev_active = nullptr;
+        for (auto & result : gf_res_prev) result->reset();
+        return true;
+    } catch (const std::exception & error) {
+        LLAMA_LOG_ERROR("%s: %s\n", __func__, error.what());
+        return false;
+    }
+}
+
+bool llama_context::qsa_tail_commit(llama_seq_id seq_id, llama_pos keep) {
+    auto * idx = dynamic_cast<llama_memory_hybrid_idx *>(memory.get());
+    if (!idx) return true;
+    synchronize();
+    try {
+        idx->qsa_tail_commit(seq_id, keep);
+        return true;
+    } catch (const std::exception & error) {
+        LLAMA_LOG_ERROR("%s: %s\n", __func__, error.what());
+        return false;
+    }
+}
+
+llama_memory_breakdown llama_get_qsa_tail_memory(const struct llama_context * ctx) {
+    return ctx->qsa_tail_memory();
+}
+llama_memory_breakdown llama_plan_qsa_tail(struct llama_context * ctx, uint32_t capacity) {
+    return ctx->plan_qsa_tail(capacity);
+}
+bool llama_set_qsa_tail(struct llama_context * ctx, uint32_t capacity) {
+    return ctx->set_qsa_tail(capacity);
+}
+bool llama_qsa_tail_commit(struct llama_context * ctx, llama_seq_id seq_id, llama_pos keep) {
+    return ctx->qsa_tail_commit(seq_id, keep);
+}
+
+llama_memory_breakdown llama_get_qsa_cache_memory(const struct llama_context * ctx) {
+    llama_memory_breakdown result;
+    if (const auto * idx = dynamic_cast<const llama_memory_hybrid_idx *>(ctx->get_memory())) {
+        for (const auto & item : idx->qsa_cache_current()) result[item.first].context += item.second;
+    }
+    return result;
+}
+
+llama_memory_breakdown llama_plan_qsa_cache_memory(struct llama_context * ctx, uint32_t budget_mib) {
+    llama_memory_breakdown result;
+    if (const auto * idx = dynamic_cast<const llama_memory_hybrid_idx *>(ctx->get_memory())) {
+        for (const auto & item : idx->qsa_cache_plan(budget_mib)) result[item.first].context += item.second;
+    }
+    return result;
+}
+
+llama_qsa_cache_stats llama_get_qsa_cache_stats(const struct llama_context * ctx) {
+    auto * idx = dynamic_cast<const llama_memory_hybrid_idx *>(ctx->get_memory());
+    return idx ? idx->qsa_cache_stats() : llama_qsa_cache_stats{};
+}
 
 uint32_t llama_context::n_ctx() const {
     return cparams.n_ctx;
@@ -1939,11 +2380,14 @@ bool llama_context::set_adapter_cvec(
 }
 
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
+    const bool qsa_profile = getenv("LLAMA_QSA_FIRST_USE_PROFILE") != nullptr;
+    const int64_t profile_start = qsa_profile ? ggml_time_us() : 0;
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
         return nullptr;
     }
+    const int64_t apply_done = qsa_profile ? ggml_time_us() : 0;
 
     auto * res = get_gf_res_prev();
     auto * gf  = res->get_gf();
@@ -1951,11 +2395,16 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // the new graph parameters
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
     const auto gparams = graph_params(res, ubatch, mctx, gtype);
+    const int64_t graph_start = qsa_profile ? ggml_time_us() : 0;
+    int64_t graph_build_us = 0;
+    int64_t graph_alloc_us = 0;
+    bool graph_reused = false;
 
     if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams)) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
         n_reused++;
+        graph_reused = true;
     } else {
         gf_res_prev_active = nullptr;
         res->reset();
@@ -1966,6 +2415,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //const auto t_start_us = ggml_time_us();
 
         gf = model.build_graph(gparams);
+        place_streamed_dense_ops(gf);
+        if (qsa_profile) graph_build_us = ggml_time_us() - graph_start;
 
         //LLAMA_LOG_INFO("graph build time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
 
@@ -1975,14 +2426,17 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             return nullptr;
         }
 
+        const int64_t alloc_start = qsa_profile ? ggml_time_us() : 0;
         if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
             ret = GGML_STATUS_ALLOC_FAILED;
             return nullptr;
         }
+        if (qsa_profile) graph_alloc_us = ggml_time_us() - alloc_start;
 
         gf_res_prev_active = res;
     }
+    const int64_t graph_done = qsa_profile ? ggml_time_us() : 0;
 
     // set the input data for the input tensors
     {
@@ -1993,12 +2447,29 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
+    const int64_t inputs_done = qsa_profile ? ggml_time_us() : 0;
 
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+    if (qsa_profile) {
+        const int64_t compute_done = ggml_time_us();
+        LLAMA_LOG_INFO("QSA_FIRST_USE_STAGE tokens=%u reused=%d apply_us=%" PRId64 " graph_us=%" PRId64
+                " build_us=%" PRId64 " alloc_us=%" PRId64 " inputs_us=%" PRId64 " compute_us=%" PRId64
+                " total_us=%" PRId64 " splits=%d\n", ubatch.n_tokens, graph_reused, apply_done - profile_start,
+                graph_done - apply_done, graph_build_us, graph_alloc_us, inputs_done - graph_done,
+                compute_done - inputs_done, compute_done - profile_start, ggml_backend_sched_get_n_splits(sched.get()));
+    }
     if (status != GGML_STATUS_SUCCESS) {
+        if (auto * idx = dynamic_cast<llama_memory_hybrid_idx *>(memory.get())) {
+            idx->qsa_tail_abort_pending();
+        }
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
         return nullptr;
+    }
+
+    if (auto * idx = dynamic_cast<llama_memory_hybrid_idx *>(memory.get()); idx && idx->qsa_tail_has_pending()) {
+        ggml_backend_sched_synchronize(sched.get());
+        idx->qsa_tail_capture();
     }
 
     ret = GGML_STATUS_SUCCESS;
@@ -3191,6 +3662,7 @@ ggml_cgraph * llama_context::graph_reserve(
     res->reset();
 
     auto * gf = model.build_graph(gparams);
+    place_streamed_dense_ops(gf);
 
     // check the graph before scheduling: cross-backend copies break the producer chain that the check follows
     if (!hadamard_verified && gf && (!model.hdmd.rot.empty() || !model.hdmd.inv.empty())) {
@@ -3316,11 +3788,30 @@ ggml_status llama_context::graph_compute(
     }
 
     copy_experts.reset();
+    dense_stream_loaded_layer = -1;
+    dense_stream_loaded_segments.clear();
+    dense_stream_upload_bytes = 0;
+    dense_stream_upload_count = 0;
+    dense_bank_copy_bytes = 0;
+    dense_stream_pack_us = 0;
+    dense_stream_stage_wait_us = 0;
+    dense_stream_submit_us = 0;
+    dense_stream_redistribute_us = 0;
     if (moe_cache) {
         moe_cache->refresh_admission_policy();
     }
 
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
+    if (dense_bank) {
+        LLAMA_LOG_INFO("DENSE_BANK_GRAPH layers=%u copied_bytes=%zu\n", dense_bank->plan.layers, dense_bank_copy_bytes);
+    }
+    if ((getenv("LLAMA_DENSE_STREAM_COALESCED") || dense_stream_admission_managed) && model.groups_qwen4_dense_layers()) {
+        LLAMA_LOG_INFO("DENSE_COALESCED_GRAPH uploads=%d source_bytes=%zu workspace_bytes=%zu pack_us=%lld stage_wait_us=%lld submit_us=%lld redistribute_us=%lld\n",
+                dense_stream_upload_count, dense_stream_upload_bytes,
+                dense_stream_workspace ? ggml_backend_buffer_get_size(dense_stream_workspace.get()) : 0,
+                (long long) dense_stream_pack_us, (long long) dense_stream_stage_wait_us,
+                (long long) dense_stream_submit_us, (long long) dense_stream_redistribute_us);
+    }
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
     }
@@ -3335,8 +3826,263 @@ ggml_status llama_context::graph_compute(
     return status;
 }
 
+void llama_context::prepare_dense_stream_ranges() {
+    if (!dense_stream_ranges.empty()) {
+        return;
+    }
+    decltype(dense_stream_ranges) ranges(model.hparams.n_layer());
+    for (const auto & entry : model.tensors_by_name) {
+        const ggml_tensor * tensor = entry.second;
+        if (!tensor->buffer || !ggml_backend_buffer_is_host(tensor->buffer) || ggml_backend_tensor_is_borrowed_read_only(tensor) ||
+            ggml_backend_buffer_get_usage(tensor->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
+            strncmp(tensor->name, "blk.", 4) != 0 || strstr(tensor->name, "_exps") != nullptr) {
+            continue;
+        }
+        char * tensor_end = nullptr;
+        const long layer = strtol(tensor->name + 4, &tensor_end, 10);
+        if (!tensor_end || *tensor_end != '.' || layer < 0 || layer >= model.hparams.n_layer()) {
+            continue;
+        }
+        auto & range = ranges[layer];
+        const uintptr_t tensor_begin = (uintptr_t) tensor->data;
+        const uintptr_t tensor_end_address = tensor_begin + ggml_nbytes(tensor);
+        range.intervals.emplace_back(tensor_begin, tensor_end_address);
+    }
+    size_t bank_bytes = 0;
+    for (auto & range : ranges) {
+        if (range.intervals.empty()) {
+            continue;
+        }
+        std::sort(range.intervals.begin(), range.intervals.end());
+        for (const auto & interval : range.intervals) {
+            if (range.segments.empty() || interval.first > range.segments.back().end) {
+                range.segments.push_back({interval.first, interval.second, 0});
+            } else {
+                range.segments.back().end = std::max(range.segments.back().end, interval.second);
+            }
+        }
+        for (auto & segment : range.segments) {
+            range.workspace_bytes = (range.workspace_bytes + 255) & ~size_t(255);
+            segment.offset = range.workspace_bytes;
+            range.workspace_bytes += segment.end - segment.begin;
+        }
+        range.bank_offset = (bank_bytes + 255) & ~size_t(255);
+        bank_bytes = range.bank_offset + range.workspace_bytes;
+    }
+    dense_stream_ranges.swap(ranges);
+}
+
+void llama_context::release_dense_stream_stages() {
+    for (auto & stage : dense_stream_stages) {
+        if (stage.event) {
+            ggml_backend_event_free(stage.event);
+            stage.event = nullptr;
+        }
+    }
+    dense_stream_stages.clear();
+    dense_stream_stage_index = 0;
+}
+
+bool llama_context::allocate_dense_stream_workspace(ggml_backend_t backend, bool pinned) {
+    if (dense_stream_pinned_unavailable || (dense_stream_backend && dense_stream_backend != backend)) {
+        return false;
+    }
+    if (pinned && dense_stream_stages.empty()) {
+        auto * host_type = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(backend));
+        for (int i = 0; i < 2; ++i) {
+            dense_stream_stages.emplace_back();
+            auto & stage = dense_stream_stages.back();
+            try {
+                stage.buffer.reset(host_type ? ggml_backend_buft_alloc_buffer(host_type, 16ull*1024ull*1024ull) : nullptr);
+                if (!stage.buffer || ggml_backend_buffer_get_type(stage.buffer.get()) != host_type) {
+                    dense_stream_pinned_unavailable = true;
+                    break;
+                }
+                stage.event = ggml_backend_event_new(ggml_backend_get_device(backend));
+            } catch (const std::exception &) {
+                dense_stream_pinned_unavailable = true;
+                break;
+            }
+            if (!stage.event) {
+                dense_stream_pinned_unavailable = true;
+                break;
+            }
+        }
+        if (dense_stream_pinned_unavailable) {
+            release_dense_stream_stages();
+            return false;
+        }
+    }
+    if (!dense_stream_workspace) {
+        size_t maximum_span = 0;
+        for (const auto & candidate : dense_stream_ranges) {
+            maximum_span = std::max(maximum_span, candidate.workspace_bytes);
+        }
+        if (maximum_span == 0 || maximum_span > 128ull*1024ull*1024ull) {
+            release_dense_stream_stages();
+            return false;
+        }
+        try {
+            dense_stream_workspace.reset(ggml_backend_alloc_buffer(backend, maximum_span));
+        } catch (const std::exception &) {
+            release_dense_stream_stages();
+            return false;
+        }
+        if (!dense_stream_workspace) {
+            release_dense_stream_stages();
+            return false;
+        }
+        dense_stream_backend = backend;
+    }
+    return true;
+}
+
+void llama_context::upload_dense_range(ggml_backend_t backend, ggml_backend_buffer_t buffer, size_t destination,
+        const void * data, size_t span, bool pinned) {
+    ggml_tensor raw{};
+    raw.type = GGML_TYPE_I8;
+    raw.ne[0] = span;
+    raw.ne[1] = raw.ne[2] = raw.ne[3] = 1;
+    raw.nb[0] = 1;
+    raw.nb[1] = raw.nb[2] = raw.nb[3] = span;
+    raw.buffer = buffer;
+    raw.data = (uint8_t *) ggml_backend_buffer_get_base(buffer) + destination;
+
+    if (pinned) {
+        for (size_t offset = 0; offset < span; offset += 16ull*1024ull*1024ull) {
+            auto & stage = dense_stream_stages[dense_stream_stage_index++ % dense_stream_stages.size()];
+            if (stage.pending) {
+                const int64_t wait_start = ggml_time_us();
+                ggml_backend_event_synchronize(stage.event);
+                dense_stream_stage_wait_us += ggml_time_us() - wait_start;
+                stage.pending = false;
+            }
+            const size_t count = std::min(16ull*1024ull*1024ull, span - offset);
+            const int64_t pack_start = ggml_time_us();
+            std::memcpy(ggml_backend_buffer_get_base(stage.buffer.get()), (const uint8_t *) data + offset, count);
+            dense_stream_pack_us += ggml_time_us() - pack_start;
+            const int64_t submit_start = ggml_time_us();
+            ggml_backend_tensor_set_async(backend, &raw, ggml_backend_buffer_get_base(stage.buffer.get()), offset, count);
+            ggml_backend_event_record(stage.event, backend);
+            dense_stream_submit_us += ggml_time_us() - submit_start;
+            stage.pending = true;
+            dense_stream_upload_count++;
+        }
+    } else {
+        const int64_t submit_start = ggml_time_us();
+        ggml_backend_tensor_set_async(backend, &raw, data, 0, span);
+        dense_stream_submit_us += ggml_time_us() - submit_start;
+        dense_stream_upload_count++;
+    }
+}
+
+bool llama_context::copy_coalesced_dense_layer(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst) {
+    if (!model.groups_qwen4_dense_layers() || strncmp(src->name, "blk.", 4) != 0 ||
+        strstr(src->name, "_exps") != nullptr || !ggml_backend_buffer_is_host(src->buffer) ||
+        ggml_backend_dev_type(ggml_backend_get_device(backend)) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+        return false;
+    }
+
+    char * end = nullptr;
+    const long il = strtol(src->name + 4, &end, 10);
+    if (!end || *end != '.' || il < 0 || il >= model.hparams.n_layer()) {
+        return false;
+    }
+
+    prepare_dense_stream_ranges();
+
+    const auto & range = dense_stream_ranges[il];
+    const uintptr_t source = (uintptr_t) src->data;
+    const auto segment = std::find_if(range.segments.begin(), range.segments.end(), [source, src] (const auto & item) {
+        return source >= item.begin && source + ggml_nbytes(src) <= item.end;
+    });
+    if (segment == range.segments.end()) {
+        return false;
+    }
+
+    if (range.workspace_bytes == 0 || range.workspace_bytes > 128ull*1024ull*1024ull ||
+        (dense_stream_backend && dense_stream_backend != backend)) {
+        return false;
+    }
+
+    if (dense_bank && il < dense_bank->plan.layers && ggml_backend_get_device(backend) == dense_bank->plan.device) {
+        ggml_tensor replica = *src;
+        replica.buffer = dense_bank->buffer.get();
+        replica.data = (uint8_t *) ggml_backend_buffer_get_base(replica.buffer) +
+                range.bank_offset + segment->offset + (source - segment->begin);
+        replica.view_src = nullptr;
+        replica.view_offs = 0;
+        const int64_t start = ggml_time_us();
+        ggml_backend_tensor_copy_async(backend, backend, &replica, dst);
+        dense_stream_redistribute_us += ggml_time_us() - start;
+        dense_bank_copy_bytes += ggml_nbytes(src);
+        return true;
+    }
+
+    const bool use_pinned = dense_stream_admission_managed ? dense_stream_pinned_requested : getenv("LLAMA_DENSE_STREAM_PINNED") != nullptr;
+    if (dense_stream_admission_managed && !dense_stream_workspace) {
+        return false;
+    }
+    if (!allocate_dense_stream_workspace(backend, use_pinned)) {
+        return false;
+    }
+
+    uint8_t * base = (uint8_t *) ggml_backend_buffer_get_base(dense_stream_workspace.get());
+
+    if (dense_stream_loaded_layer != il) {
+        dense_stream_loaded_segments.assign(range.segments.size(), false);
+        dense_stream_loaded_layer = (int) il;
+    }
+
+    const size_t segment_index = segment - range.segments.begin();
+    if (!dense_stream_loaded_segments[segment_index]) {
+        const size_t span = segment->end - segment->begin;
+        upload_dense_range(backend, dense_stream_workspace.get(), segment->offset, (const void *) segment->begin, span, use_pinned);
+        dense_stream_upload_bytes += span;
+        dense_stream_loaded_segments[segment_index] = true;
+    }
+
+    ggml_tensor staged = *src;
+    staged.buffer = dense_stream_workspace.get();
+    staged.data = base + segment->offset + (source - segment->begin);
+    staged.view_src = nullptr;
+    staged.view_offs = 0;
+    const int64_t redistribute_start = ggml_time_us();
+    ggml_backend_tensor_copy_async(backend, backend, &staged, dst);
+    dense_stream_redistribute_us += ggml_time_us() - redistribute_start;
+    return true;
+}
+
 bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data) {
     auto * lctx = static_cast<llama_context *>(user_data);
+
+    if ((lctx->dense_bank || getenv("LLAMA_DENSE_STREAM_COALESCED") || lctx->dense_stream_admission_managed) &&
+        lctx->copy_coalesced_dense_layer(backend, src, dst)) {
+        return true;
+    }
+
+    if ((getenv("LLAMA_VERIFY_DENSE_COPY") || getenv("LLAMA_DENSE_STREAM_ASYNC")) &&
+        lctx->model.groups_qwen4_dense_layers() && strncmp(src->name, "blk.", 4) == 0 &&
+        strstr(src->name, "_exps") == nullptr &&
+        ggml_backend_dev_type(ggml_backend_get_device(backend)) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+        if (getenv("LLAMA_VERIFY_DENSE_COPY")) {
+            ggml_backend_tensor_copy(src, dst);
+            ggml_backend_synchronize(backend);
+
+            std::vector<uint8_t> bytes(4*1024*1024);
+            const size_t size = ggml_nbytes(src);
+            for (size_t offset = 0; offset < size; offset += bytes.size()) {
+                const size_t n = std::min(bytes.size(), size - offset);
+                ggml_backend_tensor_get(dst, bytes.data(), offset, n);
+                if (memcmp(bytes.data(), (const uint8_t *) src->data + offset, n) != 0) {
+                    GGML_ABORT("dense weight copy differs from its mapped source: %s at offset %zu", src->name, offset);
+                }
+            }
+        } else {
+            ggml_backend_tensor_set_async(backend, dst, src->data, 0, ggml_nbytes(src));
+        }
+        return true;
+    }
 
     // the slot maps of the MoE cache
     if (lctx->moe_cache && lctx->moe_cache->copy(backend, src, dst, graph)) {
@@ -3467,6 +4213,44 @@ llm_graph_cb llama_context::graph_get_cb() const {
             }
         }
     };
+}
+
+void llama_context::place_streamed_dense_ops(ggml_cgraph * gf) {
+    if (!gf || model.arch != LLM_ARCH_QWEN4EXP || !model.groups_qwen4_dense_layers()) {
+        return;
+    }
+
+    for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+        ggml_tensor * node = ggml_graph_node(gf, i);
+        for (int j = 0; j < GGML_MAX_SRC && node->src[j]; ++j) {
+            const ggml_tensor * weight = node->src[j];
+            while (weight->view_src) {
+                weight = weight->view_src;
+            }
+            if (!weight->buffer || !ggml_backend_buffer_is_host(weight->buffer) ||
+                ggml_backend_buffer_get_usage(weight->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
+                strncmp(weight->name, "blk.", 4) != 0 || strstr(weight->name, "_exps") != nullptr) {
+                continue;
+            }
+
+            char * end = nullptr;
+            const long il = strtol(weight->name + 4, &end, 10);
+            if (!end || *end != '.' || il < 0 || il >= model.hparams.n_layer()) {
+                continue;
+            }
+
+            ggml_backend_dev_t dev = model.dev_layer((int) il);
+            if (dev == nullptr || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+                continue;
+            }
+
+            ggml_backend_t backend = backend_from_dev(dev);
+            if (backend && ggml_backend_supports_op(backend, node)) {
+                ggml_backend_sched_set_tensor_backend(sched.get(), node, backend);
+            }
+            break;
+        }
+    }
 }
 
 //
@@ -4538,6 +5322,7 @@ void llama_context::opt_epoch_iter(
             res->reset();
 
             auto * gf = model.build_graph(gparams);
+            place_streamed_dense_ops(gf);
 
             struct ggml_context * ctx_compute_opt;
             {
@@ -4658,6 +5443,9 @@ llama_context_params llama_context_default_params() {
         /*.moe_cache_size              =*/ 0,
         /*.moe_cache_slots             =*/ 0,
         /*.moe_cache_cpu_share         =*/ 0.0f,
+        /*.qsa_compact_prefill_max_tokens =*/ 0,
+        /*.qsa_kv_cache_max_mib       =*/ 0,
+        /*.qsa_tail_max_tokens        =*/ 0,
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,
         /*.embeddings                  =*/ false,
@@ -4666,6 +5454,13 @@ llama_context_params llama_context_default_params() {
         /*.op_offload                  =*/ true,
         /*.swa_full                    =*/ true,
         /*.kv_unified                  =*/ false,
+        /*.qsa_compact                 =*/ false,
+        /*.qsa_attention_kv_cpu        =*/ false,
+        /*.qsa_prefill_shared          =*/ false,
+        /*.qsa_prefill_deferred        =*/ false,
+        /*.qsa_prefill_masked          =*/ false,
+        /*.qsa_prefill_adaptive        =*/ false,
+        /*.qsa_gpu_tail                =*/ false,
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,

@@ -5437,9 +5437,13 @@ static void ggml_compute_forward_get_rows_q(
 
         GGML_ASSERT(i01 >= 0 && i01 < ne01);
 
-        dequantize_row_q(
-                (const void *) ((char *) src0->data + i01*nb01 + i11*nb02 + i12*nb03),
-                     (float *) ((char *)  dst->data + i10*nb1  + i11*nb2  + i12*nb3), nc);
+        const void * source = (const void *) ((char *) src0->data + i01*nb01 + i11*nb02 + i12*nb03);
+        void * target = (void *) ((char *) dst->data + i10*nb1 + i11*nb2 + i12*nb3);
+        if (dst->type == src0->type) {
+            memcpy(target, source, ggml_row_size(type, nc));
+        } else {
+            dequantize_row_q(source, (float *) target, nc);
+        }
     }
 }
 
@@ -5657,7 +5661,8 @@ static void ggml_compute_forward_set_rows_impl(
     assert(ne0  == nc);
     assert(ne2  == ne02);
     assert(ne3  == ne03);
-    GGML_ASSERT(src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16);
+    GGML_ASSERT(src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16 ||
+                (src0->type == GGML_TYPE_Q4_0 && dst->type == GGML_TYPE_Q4_0));
     assert(ne02 % ne11 == 0);
     assert(ne03 % ne12 == 0);
 
@@ -5718,6 +5723,10 @@ static void ggml_compute_forward_set_rows_impl(
                         from_float(wdata,
                                 ((char *) dst->data + i1*nb1 + i02*nb2 + i03*nb3), nc);
                     }
+                } else if constexpr (std::is_same_v<src_t, uint8_t>) {
+                    GGML_ASSERT(dst->type == src0->type);
+                    memcpy((char *) dst->data + i1*nb1 + i02*nb2 + i03*nb3,
+                           (const char *) src0->data + i*nb01 + i02*nb02 + i03*nb03, rs);
                 } else {
                     GGML_ABORT("src0->type = %d (%s) not supported", src0->type, ggml_type_name(src0->type));
                 }
@@ -5734,6 +5743,17 @@ void ggml_compute_forward_set_rows(
     const ggml_tensor * src1 = dst->src[1];
 
     switch (src0->type) {
+        case GGML_TYPE_Q4_0:
+            {
+                GGML_ASSERT(dst->type == GGML_TYPE_Q4_0);
+                if (src1->type == GGML_TYPE_I64) {
+                    ggml_compute_forward_set_rows_impl<uint8_t, int64_t>(params, dst);
+                } else if (src1->type == GGML_TYPE_I32) {
+                    ggml_compute_forward_set_rows_impl<uint8_t, int32_t>(params, dst);
+                } else {
+                    GGML_ABORT("src1->type = %d (%s) not supported", src1->type, ggml_type_name(src1->type));
+                }
+            } break;
         case GGML_TYPE_F32:
             {
                 if (src1->type == GGML_TYPE_I64) {

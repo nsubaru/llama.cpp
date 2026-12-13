@@ -69,6 +69,22 @@ struct llama_context {
     uint32_t n_ctx_allocated() const { return cparams.n_ctx_allocated; }
     bool set_capacity(uint32_t capacity);
     llama_memory_breakdown plan_capacity(uint32_t capacity);
+    llama_memory_breakdown plan_qsa_cache(uint32_t budget_mib);
+    bool set_qsa_cache(uint32_t budget_mib);
+    llama_memory_breakdown qsa_prefill_workspace_memory() const;
+    llama_memory_breakdown plan_qsa_prefill_workspace(uint32_t capacity);
+    bool set_qsa_prefill_workspace(uint32_t capacity);
+
+    llama_memory_breakdown dense_stream_workspace_memory() const;
+    llama_memory_breakdown plan_dense_stream_workspace(bool pinned);
+    bool set_dense_stream_workspace(bool enabled, bool pinned);
+    llama_dense_bank_plan plan_dense_bank(uint32_t layers);
+    llama_dense_bank_ptr create_dense_bank(const llama_dense_bank_plan & admitted, ggml_abort_callback cancelled, void * user_data);
+    bool bind_dense_bank(const llama_dense_bank_ptr & bank);
+    llama_memory_breakdown qsa_tail_memory() const;
+    llama_memory_breakdown plan_qsa_tail(uint32_t capacity);
+    bool set_qsa_tail(uint32_t capacity);
+    bool qsa_tail_commit(llama_seq_id seq_id, llama_pos keep);
     uint32_t n_ctx_seq() const;
     uint32_t n_batch()   const;
     uint32_t n_ubatch()  const;
@@ -308,6 +324,13 @@ private:
 
     llm_graph_cb graph_get_cb() const;
 
+    void place_streamed_dense_ops(ggml_cgraph * gf);
+    void prepare_dense_stream_ranges();
+    void release_dense_stream_stages();
+    bool allocate_dense_stream_workspace(ggml_backend_t backend, bool pinned);
+    void upload_dense_range(ggml_backend_t backend, ggml_backend_buffer_t buffer, size_t offset,
+            const void * data, size_t bytes, bool pinned);
+
     // parameters defining the backend scheduler instance
     struct sched_params {
         size_t max_nodes  = 0;
@@ -327,6 +350,7 @@ private:
 
     // ggml_backend_sched copy callback, copies only the experts used by MUL_MAT_ID and updates the MoE cache
     static bool sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data);
+    bool copy_coalesced_dense_layer(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst);
 
     // ggml_backend_sched realloc callback, counts and traces the graph reallocations of this context
     static void sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph * gf, bool backend_ids_changed, bool graph_size_changed, void * user_data);
@@ -444,6 +468,41 @@ private:
     };
 
     copy_experts_info copy_experts;
+
+    struct dense_stream_segment {
+        uintptr_t begin = 0;
+        uintptr_t end = 0;
+        size_t offset = 0;
+    };
+    struct dense_stream_layer_range {
+        std::vector<std::pair<uintptr_t, uintptr_t>> intervals;
+        std::vector<dense_stream_segment> segments;
+        size_t workspace_bytes = 0;
+        size_t bank_offset = 0;
+    };
+    std::vector<dense_stream_layer_range> dense_stream_ranges;
+    llama_dense_bank_ptr dense_bank;
+    size_t dense_bank_copy_bytes = 0;
+    ggml_backend_buffer_ptr dense_stream_workspace;
+    ggml_backend_t dense_stream_backend = nullptr;
+    int dense_stream_loaded_layer = -1;
+    std::vector<bool> dense_stream_loaded_segments;
+    struct dense_stream_stage {
+        ggml_backend_buffer_ptr buffer;
+        ggml_backend_event_t event = nullptr;
+        bool pending = false;
+    };
+    std::vector<dense_stream_stage> dense_stream_stages;
+    size_t dense_stream_stage_index = 0;
+    bool dense_stream_pinned_unavailable = false;
+    bool dense_stream_admission_managed = false;
+    bool dense_stream_pinned_requested = false;
+    size_t dense_stream_upload_bytes = 0;
+    int dense_stream_upload_count = 0;
+    int64_t dense_stream_pack_us = 0;
+    int64_t dense_stream_stage_wait_us = 0;
+    int64_t dense_stream_submit_us = 0;
+    int64_t dense_stream_redistribute_us = 0;
 
     // graph reallocations during inference where the backend assignments did not change, split by whether the
     // graph size is the same as the previously scheduled one (unexpected) or different

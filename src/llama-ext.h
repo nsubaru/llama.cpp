@@ -9,6 +9,7 @@
 
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -165,6 +166,69 @@ LLAMA_API uint64_t llama_get_moe_device_route_masks(const struct llama_context *
 LLAMA_API bool llama_drop_moe_cache(struct llama_context * ctx);
 // Metadata-only projection, including page padding and growth-dependent compute backing.
 LLAMA_API llama_memory_breakdown llama_plan_context_capacity(struct llama_context * ctx, uint32_t capacity);
+// Plans and applies retained QSA GPU KV residency; the caller must admit the plan before applying it.
+LLAMA_API llama_memory_breakdown llama_plan_qsa_cache(struct llama_context * ctx, uint32_t budget_mib);
+LLAMA_API bool llama_set_qsa_cache(struct llama_context * ctx, uint32_t budget_mib);
+// Physical QSA allocations by owner. Pinned bytes are also host-private bytes in Rem's ledger.
+LLAMA_API llama_memory_breakdown llama_get_qsa_prefill_workspace_memory(const struct llama_context * ctx);
+LLAMA_API llama_memory_breakdown llama_plan_qsa_prefill_workspace(struct llama_context * ctx, uint32_t capacity);
+LLAMA_API bool llama_set_qsa_prefill_workspace(struct llama_context * ctx, uint32_t capacity);
+// Dense stream workspace is independent of the scheduler's graph buffers. Admit the plan before enabling it.
+LLAMA_API llama_memory_breakdown llama_get_dense_stream_workspace_memory(const struct llama_context * ctx);
+LLAMA_API llama_memory_breakdown llama_plan_dense_stream_workspace(struct llama_context * ctx, bool pinned);
+LLAMA_API bool llama_set_dense_stream_workspace(struct llama_context * ctx, bool enabled, bool pinned);
+
+// Immutable replicas of the first N grouped, mapped layers. Charge one plan per
+// shared handle. The existing stream stages, if present, are borrowed during upload.
+struct llama_dense_bank;
+using llama_dense_bank_ptr = std::shared_ptr<const llama_dense_bank>;
+struct llama_dense_bank_plan {
+    ggml_backend_dev_t device = nullptr;
+    size_t gpu_bytes = 0;
+    size_t host_bytes = 0;
+    size_t source_bytes = 0;
+    uint32_t layers = 0;
+};
+// Between calls to decode, with exclusive access to ctx. Creation requires the
+// admitted plan and publishes only after all copies have completed.
+LLAMA_API llama_dense_bank_plan llama_plan_dense_bank(llama_context * ctx, uint32_t layers);
+LLAMA_API llama_dense_bank_ptr llama_create_dense_bank(llama_context * ctx, const llama_dense_bank_plan & admitted,
+        ggml_abort_callback cancelled = nullptr, void * user_data = nullptr);
+// A null handle drops this context's reference after draining all consumers.
+LLAMA_API bool llama_bind_dense_bank(llama_context * ctx, const llama_dense_bank_ptr & bank);
+LLAMA_API size_t llama_dense_bank_resident_bytes(const llama_dense_bank_ptr & bank);
+LLAMA_API llama_memory_breakdown llama_get_qsa_tail_memory(const struct llama_context * ctx);
+LLAMA_API llama_memory_breakdown llama_plan_qsa_tail(struct llama_context * ctx, uint32_t capacity);
+LLAMA_API bool llama_set_qsa_tail(struct llama_context * ctx, uint32_t capacity);
+LLAMA_API bool llama_qsa_tail_commit(struct llama_context * ctx, llama_seq_id seq_id, llama_pos keep);
+LLAMA_API llama_memory_breakdown llama_get_qsa_cache_memory(const struct llama_context * ctx);
+LLAMA_API llama_memory_breakdown llama_plan_qsa_cache_memory(struct llama_context * ctx, uint32_t budget_mib);
+
+struct llama_qsa_cache_stats {
+    uint64_t calls = 0;
+    uint64_t hits = 0;
+    uint64_t misses = 0;
+    uint64_t evictions = 0;
+    uint64_t uploaded_bytes = 0;
+    uint64_t transfer_calls = 0;
+    uint64_t callback_us = 0;
+    uint64_t transfer_us = 0;
+    uint64_t transfer_wait_us = 0;
+    uint64_t full_layer_calls = 0;
+    uint64_t selected_union_calls = 0;
+    uint64_t selection_us = 0;
+    uint64_t directory_us = 0;
+    uint64_t validation_us = 0;
+    uint64_t packing_us = 0;
+    uint64_t staging_us = 0;
+    uint64_t remapping_us = 0;
+    uint64_t resident_bytes = 0;
+    uint64_t pinned_bytes = 0;
+    uint64_t shadow_bytes = 0;
+    uint32_t capacity_blocks = 0;
+};
+
+LLAMA_API llama_qsa_cache_stats llama_get_qsa_cache_stats(const struct llama_context * ctx);
 
 LLAMA_API std::vector<ggml_tensor *> llama_memory_get_tensors(const llama_memory_t mem);
 

@@ -46,6 +46,16 @@ struct llama_cparams {
     bool fused_dsv4_hc_post;
     bool auto_fhc;
     bool fused_top_k_mask;   // use fused top-k sparse attention mask
+    bool qsa_compact;        // select Qwen4 attention K/V rows for decode and MTP verification
+    bool qsa_attn_cpu;       // keep Qwen4 attention K/V on the host while indexer and recurrent caches stay on the GPU
+    bool qsa_prefill_shared;
+    bool qsa_prefill_deferred;
+    bool qsa_prefill_masked;
+    bool qsa_prefill_adaptive;
+    bool qsa_gpu_tail;
+    uint32_t qsa_compact_prefill_max_tokens;
+    uint32_t qsa_kv_cache_max_mib;
+    uint32_t qsa_tail_max_tokens;
     bool auto_ftkm;
     bool fused_kv_rows;      // unified cache: attend to the cells of each sequence only (ggml_flash_attn_ext_rows)
     bool auto_fkvr;

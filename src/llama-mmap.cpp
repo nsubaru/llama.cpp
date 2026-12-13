@@ -1060,7 +1060,7 @@ const bool llama_mlock::SUPPORTED = true;
 const bool llama_mlock::SUPPORTED = false;
 #endif
 
-void llama_prefetch(llama_memory_ranges mr) {
+void llama_prefetch(llama_memory_ranges mr, llama_prefetch_stats * stats) {
 #if defined(__linux__) || defined(__APPLE__) || (defined(_WIN32) && _WIN32_WINNT >= 0x602)
     if (mr.empty()) {
         return;
@@ -1112,6 +1112,12 @@ void llama_prefetch(llama_memory_ranges mr) {
         mr[n_ranges++] = { (const void *) begin, end - begin };
     }
     mr.resize(n_ranges);
+    if (stats) {
+        stats->merged_ranges = mr.size();
+        for (const auto & range : mr) {
+            stats->merged_bytes += range.size;
+        }
+    }
 #if defined(_WIN32)
     // prefetch the merged ranges in one call, so the reads can be issued concurrently
     std::vector<WIN32_MEMORY_RANGE_ENTRY> entries;

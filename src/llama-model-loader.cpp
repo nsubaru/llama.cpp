@@ -1235,7 +1235,11 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         const bool group_layer = group_qwen4_dense_layers && !is_lazy && tn.bid >= 0 &&
             static_cast<uint32_t>(tn.bid) < hparams.n_layer() && dev != nullptr &&
             ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU;
-        const ctx_key key { buft, is_lazy, group_layer ? tn.bid + 1 : 0 };
+        // A no-allocation context has one dummy buffer with one protection flag.
+        // Mirror the live per-tensor views: a protected external expert must
+        // never mark ordinary mapped dense weights in that buffer as protected.
+        const bool protected_group = no_alloc && group_qwen4_dense_layers && borrowed_tensor_views.count(tn.str()) != 0;
+        const ctx_key key { buft, is_lazy, protected_group ? -1 : (group_layer ? tn.bid + 1 : 0) };
 
         auto it = ctx_map.find(key);
         if (it == ctx_map.end()) {

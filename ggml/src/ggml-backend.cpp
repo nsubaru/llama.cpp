@@ -1379,6 +1379,7 @@ struct ggml_backend_sched_split {
     struct ggml_tensor ** inputs;
     int n_inputs;
     int inputs_capacity;
+    bool host_weight_copy_started;
     // graph view of this split
     struct ggml_cgraph graph;
 };
@@ -1437,6 +1438,7 @@ struct ggml_backend_sched {
     size_t context_buffer_size;
 
     bool op_offload;
+    bool group_host_weights_by_layer;
 
     int debug;
 
@@ -1683,6 +1685,18 @@ static void ggml_backend_sched_set_if_supported(ggml_backend_sched_t sched, stru
 }
 
 // assigns backends to ops and splits the graph into subgraphs that can be computed on the same backend
+static int ggml_backend_sched_host_weight_layer(const ggml_tensor * tensor) {
+    if (!tensor || !tensor->buffer || tensor->buffer->usage != GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
+        !ggml_backend_buffer_is_host(tensor->buffer) || strncmp(tensor->name, "blk.", 4) != 0 ||
+        strstr(tensor->name, "_exps") != NULL) {
+        return -1;
+    }
+
+    char * end = NULL;
+    const long layer = strtol(tensor->name + 4, &end, 10);
+    return end && *end == '.' && layer >= 0 && layer <= INT_MAX ? (int) layer : -1;
+}
+
 bool ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
     // reset splits
     sched->n_splits = 0;
@@ -1956,6 +1970,18 @@ bool ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                     if (src->buffer != NULL && src->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
                         int src_backend_id = tensor_backend_id(src);
                         if (src_backend_id != cur_backend_id && !ggml_backend_sched_buffer_supported(sched, src, cur_backend_id)) {
+                            if (sched->group_host_weights_by_layer) {
+                                const int layer = ggml_backend_sched_host_weight_layer(src);
+                                if (layer >= 0) {
+                                    bool same_layer = false;
+                                    for (int k = 0; k < split->n_inputs; ++k) {
+                                        same_layer |= ggml_backend_sched_host_weight_layer(split->inputs[k]) == layer;
+                                    }
+                                    if (same_layer) {
+                                        continue;
+                                    }
+                                }
+                            }
                             need_new_split = true;
                             break;
                         }
@@ -2388,15 +2414,19 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
         return false;
     }
 
-    // wait for the split backend to finish using the input before overwriting it
-    if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
-        ggml_backend_event_wait(split_backend, sched->events[split_backend_id][sched->cur_copy]);
-    } else {
-        ggml_backend_synchronize(split_backend);
+    const bool grouped_dense_input = sched->group_host_weights_by_layer && ggml_backend_sched_host_weight_layer(input) >= 0;
+    if (!grouped_dense_input || !split->host_weight_copy_started) {
+        // The first copy waits for the preceding split; later copies use distinct destinations on the same stream.
+        if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
+            ggml_backend_event_wait(split_backend, sched->events[split_backend_id][sched->cur_copy]);
+        } else {
+            ggml_backend_synchronize(split_backend);
+        }
     }
 
     if (sched->callback_copy != NULL && ggml_backend_sched_is_host_weight(input) &&
         sched->callback_copy(split_backend, input, input_cpy, &split->graph, sched->callback_copy_user_data)) {
+        split->host_weight_copy_started |= grouped_dense_input;
         return false;
     }
 
@@ -2478,11 +2508,29 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
 static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
     struct ggml_backend_sched_split * splits = sched->splits;
+    const bool qsa_split_profile = getenv("LLAMA_QSA_SPLIT_PROFILE") != NULL;
+    const bool dense_stream_profile = getenv("LLAMA_DENSE_STREAM_PROFILE") != NULL;
+    int64_t dense_weight_us = 0;
+    int64_t expert_weight_us = 0;
+    int64_t other_weight_us = 0;
+    size_t dense_weight_bytes = 0;
+    size_t expert_weight_bytes = 0;
+    int dense_weight_copies = 0;
+    int expert_weight_copies = 0;
+    struct dense_copy_layout {
+        uintptr_t src;
+        uintptr_t dst;
+        size_t size;
+        ggml_backend_buffer_t buffer;
+    };
+    std::vector<dense_copy_layout> dense_layouts;
 
     int prev_backend_id = -1;
 
     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
+        const int64_t split_start = qsa_split_profile ? ggml_time_us() : 0;
         struct ggml_backend_sched_split * split = &splits[split_id];
+        split->host_weight_copy_started = false;
         int split_backend_id = split->backend_id;
         ggml_backend_t split_backend = sched->backends[split_backend_id];
 
@@ -2495,6 +2543,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 ggml_backend_synchronize(sched->backends[prev_backend_id]);
             }
         }
+        const int64_t wait_done = qsa_split_profile ? ggml_time_us() : 0;
 
         // copy the input tensors to the split backend
         // the weights in host memory are copied last, so that the copy callback can read the other inputs of the split
@@ -2505,19 +2554,40 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 host_read_pending |= ggml_backend_sched_copy_input(sched, split, input);
             }
         }
+        const int64_t input_done = qsa_split_profile ? ggml_time_us() : 0;
         // the host data of async copies can be overwritten by later splits or by the user after this function returns
         if (host_read_pending) {
             ggml_backend_synchronize(split_backend);
         }
+        const int64_t host_sync_done = qsa_split_profile ? ggml_time_us() : 0;
         // after the copies above, which may read host memory reused by the copies of the next split
         // before the weights, whose copy callback may queue large uploads
         ggml_backend_sched_prefetch_inputs(sched, split_id);
+        const int64_t prefetch_done = qsa_split_profile ? ggml_time_us() : 0;
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
             struct ggml_tensor * input = split->inputs[input_id];
             if (ggml_backend_sched_is_host_weight(input) && sched->hv_tensor_requires_copy[hash_id(input)]) {
+                const int64_t copy_start = dense_stream_profile ? ggml_time_us() : 0;
                 ggml_backend_sched_copy_input(sched, split, input);
+                if (dense_stream_profile) {
+                    const int64_t copy_us = ggml_time_us() - copy_start;
+                    if (sched->group_host_weights_by_layer && ggml_backend_sched_host_weight_layer(input) >= 0) {
+                        dense_weight_us += copy_us;
+                        dense_weight_bytes += ggml_nbytes(input);
+                        dense_weight_copies++;
+                        const ggml_tensor * dst = tensor_copy(input, split_backend_id, sched->cur_copy);
+                        dense_layouts.push_back({(uintptr_t) input->data, (uintptr_t) dst->data, ggml_nbytes(input), dst->buffer});
+                    } else if (strstr(input->name, "_exps") != NULL) {
+                        expert_weight_us += copy_us;
+                        expert_weight_bytes += ggml_nbytes(input);
+                        expert_weight_copies++;
+                    } else {
+                        other_weight_us += copy_us;
+                    }
+                }
             }
         }
+        const int64_t weight_done = qsa_split_profile ? ggml_time_us() : 0;
 
         if (!sched->callback_eval) {
             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
@@ -2557,13 +2627,49 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 j0 = j1;
             }
         }
+        const int64_t compute_done = qsa_split_profile ? ggml_time_us() : 0;
 
         // record the event of this split
         if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
             ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy], split_backend);
         }
+        if (qsa_split_profile && compute_done - split_start >= 5000) {
+            const ggml_tensor * first = split->graph.n_nodes ? split->graph.nodes[0] : NULL;
+            GGML_LOG_INFO("QSA_SPLIT id=%d count=%d backend=%s nodes=%d inputs=%d first=%s"
+                    " wait_us=%lld input_us=%lld host_sync_us=%lld prefetch_us=%lld weight_us=%lld"
+                    " compute_us=%lld total_us=%lld\n", split_id, sched->n_splits, ggml_backend_name(split_backend),
+                    split->graph.n_nodes, split->n_inputs, first ? first->name : "",
+                    (long long) (wait_done - split_start), (long long) (input_done - wait_done),
+                    (long long) (host_sync_done - input_done), (long long) (prefetch_done - host_sync_done),
+                    (long long) (weight_done - prefetch_done), (long long) (compute_done - weight_done),
+                    (long long) (compute_done - split_start));
+        }
 
         prev_backend_id = split_backend_id;
+    }
+
+    if (dense_stream_profile) {
+        std::sort(dense_layouts.begin(), dense_layouts.end(), [] (const dense_copy_layout & left, const dense_copy_layout & right) {
+            return left.src < right.src;
+        });
+        int adjacent_source_pairs = 0;
+        int adjacent_matched_pairs = 0;
+        for (size_t i = 1; i < dense_layouts.size(); ++i) {
+            const auto & previous = dense_layouts[i - 1];
+            const auto & current = dense_layouts[i];
+            if (previous.src + previous.size == current.src) {
+                adjacent_source_pairs++;
+                if (previous.buffer == current.buffer && previous.dst + previous.size == current.dst) {
+                    adjacent_matched_pairs++;
+                }
+            }
+        }
+        GGML_LOG_INFO("DENSE_STREAM_GRAPH splits=%d dense_copies=%d dense_bytes=%zu dense_copy_us=%lld"
+                " expert_copies=%d expert_source_bytes=%zu expert_copy_us=%lld other_copy_us=%lld"
+                " adjacent_source_pairs=%d adjacent_matched_pairs=%d\n",
+                sched->n_splits, dense_weight_copies, dense_weight_bytes, (long long) dense_weight_us,
+                expert_weight_copies, expert_weight_bytes, (long long) expert_weight_us, (long long) other_weight_us,
+                adjacent_source_pairs, adjacent_matched_pairs);
     }
 
     return GGML_STATUS_SUCCESS;
@@ -2798,6 +2904,11 @@ void ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backe
     GGML_ASSERT(sched);
     sched->callback_copy = callback;
     sched->callback_copy_user_data = user_data;
+}
+
+void ggml_backend_sched_set_host_weight_layer_grouping(ggml_backend_sched_t sched, bool enabled) {
+    GGML_ASSERT(sched);
+    sched->group_host_weights_by_layer = enabled;
 }
 
 void ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_backend_sched_realloc_callback callback, void * user_data) {

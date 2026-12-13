@@ -1585,6 +1585,13 @@ extern "C" {
             struct ggml_tensor  * a,  // data
             struct ggml_tensor  * b); // row indices
 
+    // Preserve a quantized source's row bytes instead of dequantizing them.
+    // The GGML CPU backend executes this variant; callers must assign it to a CPU scheduler backend.
+    GGML_API struct ggml_tensor * ggml_get_rows_quantized(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * b);
+
     GGML_API struct ggml_tensor * ggml_get_rows_back(
             struct ggml_context * ctx,
             struct ggml_tensor  * a,  // gradients of ggml_get_rows result

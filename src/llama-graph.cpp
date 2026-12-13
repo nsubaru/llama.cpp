@@ -14,6 +14,7 @@
 #include "llama-kv-cache-msa.h"
 #include "llama-kv-cache-dsv4.h"
 #include "llama-memory-hybrid.h"
+#include "llama-memory-hybrid-idx.h"
 #include "llama-memory-hybrid-iswa.h"
 #include "llama-memory-recurrent.h"
 
@@ -1309,7 +1310,14 @@ void llm_graph_input_attn_cross::set_input(const llama_ubatch * ubatch) {
 
 void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
     mctx->get_attn()->set_input_k_idxs(inp_attn->self_k_idxs, ubatch);
-    mctx->get_attn()->set_input_v_idxs(inp_attn->self_v_idxs, ubatch);
+    // A persistent GPU tail does not write the host V tensor in this graph, so its index input can be pruned.
+    if (inp_attn->self_v_idxs->buffer) {
+        mctx->get_attn()->set_input_v_idxs(inp_attn->self_v_idxs, ubatch);
+    }
+    if (const auto * idx = dynamic_cast<const llama_memory_hybrid_idx_context *>(mctx)) {
+        idx->qsa_cache_mark_writes(inp_attn->self_k_idxs, inp_attn->self_v_idxs);
+        idx->qsa_tail_prepare(inp_attn->self_k_idxs, ubatch);
+    }
 
     // kv_rows and the mask stay unallocated if all attention layers have their own (e.g. qwen4exp QSA)
     mctx->get_attn()->set_input_attn_mask(inp_attn->self_attn_mask, ubatch, cparams.causal_attn);
@@ -3212,6 +3220,31 @@ ggml_tensor * llm_graph_context::build_pos_bias(ggml_tensor * pos_bucket, ggml_t
     return pos_bias;
 }
 
+static void qsa_remap_gpu_tail_rows(ggml_tensor * dst, int ith, int nth, void * userdata) {
+    GGML_UNUSED(nth);
+    GGML_UNUSED(userdata);
+    if (ith != 0) return;
+
+    const ggml_tensor * selected = dst->src[0];
+    const ggml_tensor * written  = dst->src[1];
+    GGML_ASSERT(selected->type == GGML_TYPE_I32 && written->type == GGML_TYPE_I64);
+    const auto * selected_rows = static_cast<const int32_t *>(selected->data);
+    const auto * written_rows  = static_cast<const int64_t *>(written->data);
+    auto * mapped = static_cast<int32_t *>(dst->data);
+    const int64_t n_selected = ggml_nelements(selected);
+    const int64_t n_written  = ggml_nelements(written);
+    GGML_ASSERT(n_selected + n_written <= INT32_MAX);
+    for (int64_t i = 0; i < n_selected; ++i) {
+        mapped[i] = int32_t(i);
+        for (int64_t j = 0; j < n_written; ++j) {
+            if (selected_rows[i] == written_rows[j]) {
+                mapped[i] = int32_t(n_selected + j);
+                break;
+            }
+        }
+    }
+}
+
 ggml_tensor * llm_graph_context::build_attn_mha(
          ggml_tensor * q,
          ggml_tensor * k,
@@ -3226,7 +3259,12 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                float   kq_scale,
                  int   il,
          ggml_tensor * k_scale,
-         ggml_tensor * v_scale) const {
+         ggml_tensor * v_scale,
+                bool   qsa_resident,
+         ggml_tensor * qsa_upload_dependency,
+         ggml_tensor * qsa_tail_k,
+         ggml_tensor * qsa_tail_v,
+         ggml_tensor * qsa_tail_idxs) const {
     const bool v_trans = v->nb[1] > v->nb[2];
 
     // split the batch into streams if needed
@@ -3240,6 +3278,73 @@ ggml_tensor * llm_graph_context::build_attn_mha(
     q = ggml_permute(ctx0, q, 0, 2, 1, 3);
     k = ggml_permute(ctx0, k, 0, 2, 1, 3);
     v = ggml_permute(ctx0, v, 0, 2, 1, 3);
+
+    if (kv_rows && cparams.qsa_attn_cpu && !qsa_resident && k->type == GGML_TYPE_Q4_0 && v->type == GGML_TYPE_Q4_0) {
+        // The authoritative Qwen4 K/V remains on the CPU. Gather its exact quantized rows there
+        // and move only the selected working set to the GPU attention backend.
+        GGML_ASSERT(k->ne[3] == 1 && v->ne[3] == 1);
+
+        const auto gather = [&](ggml_tensor * source) {
+            ggml_tensor * selected = nullptr;
+            for (int64_t stream = 0; stream < kv_rows->ne[1]; ++stream) {
+                ggml_tensor * rows = ggml_view_1d(ctx0, kv_rows, kv_rows->ne[0], stream*kv_rows->nb[1]);
+                rows = ggml_repeat_4d(ctx0, rows, rows->ne[0], source->ne[2], 1, 1);
+
+                ggml_tensor * part = ggml_get_rows_quantized(ctx0, source, rows);
+                ggml_backend_sched_set_tensor_backend(sched, part, backend_cpu);
+                if (selected) {
+                    selected = ggml_concat(ctx0, selected, part, 1);
+                    ggml_backend_sched_set_tensor_backend(sched, selected, backend_cpu);
+                } else {
+                    selected = part;
+                }
+            }
+            return selected;
+        };
+
+        k = gather(k);
+        v = gather(v);
+        if (getenv("LLAMA_QSA_TRACE") != nullptr) {
+            cb(k, "qsa_host_k_sel", il);
+            cb(v, "qsa_host_v_sel", il);
+        }
+        if (qsa_tail_k) {
+            GGML_ASSERT(qsa_tail_v && qsa_tail_idxs);
+            GGML_ASSERT(qsa_tail_k->type == k->type && qsa_tail_v->type == v->type);
+            GGML_ASSERT(qsa_tail_k->ne[2] == ggml_nelements(qsa_tail_idxs));
+            const auto * hybrid = dynamic_cast<const llama_memory_hybrid_idx_context *>(mctx);
+            if (hybrid && hybrid->has_qsa_tail(il)) {
+                const auto maps = hybrid->build_qsa_tail_maps(ctx0, sched, backend_cpu, il, kv_rows, qsa_tail_idxs);
+                GGML_ASSERT(maps.rows && maps.slots);
+                auto gather_tail = [&](ggml_tensor * source) {
+                    source = ggml_permute(ctx0, source, 0, 2, 1, 3);
+                    ggml_tensor * selected = nullptr;
+                    for (int64_t stream = 0; stream < maps.slots->ne[1]; ++stream) {
+                        ggml_tensor * slots = ggml_view_1d(ctx0, maps.slots, maps.slots->ne[0], stream*maps.slots->nb[1]);
+                        slots = ggml_repeat_4d(ctx0, slots, slots->ne[0], source->ne[2], 1, 1);
+                        ggml_tensor * part = ggml_get_rows_quantized(ctx0, source, slots);
+                        selected = selected ? ggml_concat(ctx0, selected, part, 1) : part;
+                    }
+                    return selected;
+                };
+                k = ggml_concat(ctx0, k, gather_tail(hybrid->get_qsa_tail_k(il)), 1);
+                v = ggml_concat(ctx0, v, gather_tail(hybrid->get_qsa_tail_v(il)), 1);
+                kv_rows = maps.rows;
+            } else {
+                ggml_tensor * args[] = { kv_rows, qsa_tail_idxs };
+                ggml_tensor * mapped = ggml_custom_4d(ctx0, GGML_TYPE_I32, kv_rows->ne[0], kv_rows->ne[1], 1, 1,
+                        args, 2, qsa_remap_gpu_tail_rows, 1, nullptr);
+                ggml_backend_sched_set_tensor_backend(sched, mapped, backend_cpu);
+                kv_rows = mapped;
+            }
+            k = ggml_concat(ctx0, k, ggml_cont(ctx0, ggml_permute(ctx0, qsa_tail_k, 0, 2, 1, 3)), 1);
+            v = ggml_concat(ctx0, v, ggml_cont(ctx0, ggml_permute(ctx0, qsa_tail_v, 0, 2, 1, 3)), 1);
+        } else {
+            kv_rows = ggml_reshape_2d(ctx0,
+                ggml_cast(ctx0, ggml_arange(ctx0, 0.0f, (float) (kv_rows->ne[0]*kv_rows->ne[1]), 1.0f), GGML_TYPE_I32),
+                kv_rows->ne[0], kv_rows->ne[1]);
+        }
+    }
 
     ggml_tensor * cur;
 
@@ -3271,6 +3376,20 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         } else {
             cur = ggml_flash_attn_ext(ctx0, q, k, v, kq_mask, kq_scale, hparams.f_max_alibi_bias,
                                       hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
+        }
+        if (qsa_upload_dependency) {
+            GGML_ASSERT(!kv_rows && cur->src[8] == nullptr);
+            cur->src[8] = qsa_upload_dependency;
+        }
+        if ((kv_rows || qsa_resident) && cparams.qsa_attn_cpu) {
+            const ggml_backend_dev_t attention_device = model.dev_layer(il);
+            for (int i = 0; i < ggml_backend_sched_get_n_backends(sched); ++i) {
+                ggml_backend_t backend = ggml_backend_sched_get_backend(sched, i);
+                if (ggml_backend_get_device(backend) == attention_device) {
+                    ggml_backend_sched_set_tensor_backend(sched, cur, backend);
+                    break;
+                }
+            }
         }
         res->add_fused_node({kv_rows ? LLM_FUSED_OP_FLASH_ATTN_KV_ROWS : LLM_FUSED_OP_FLASH_ATTN, cur, il});
 

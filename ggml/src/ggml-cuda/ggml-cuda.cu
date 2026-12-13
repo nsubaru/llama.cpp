@@ -1447,6 +1447,7 @@ static bool ggml_cuda_reserved_update(ggml_backend_buffer_t buffer, const ggml_b
         CU_CHECK(cuMemRelease((CUmemGenericAllocationHandle) chunk.handle));
         ggml_backend_account_allocation(GGML_BACKEND_ALLOCATION_DEVICE, chunk.size, true);
     };
+    if (!ctx->chunks.empty()) CUDA_CHECK(cudaDeviceSynchronize());
     const bool result = ggml_sparse_update(ctx->chunks, ctx->reserved_size, ctx->granularity, ranges, count,
         [ctx, physical_device, &access_descs](ggml_sparse_chunk & chunk) {
             CUmemAllocationProp prop = {}; prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
@@ -1943,6 +1944,7 @@ static bool ggml_backend_buft_is_cuda_host(ggml_backend_buffer_type_t buft) {
 }
 
 static void ggml_backend_cuda_host_buffer_free_buffer(ggml_backend_buffer_t buffer) {
+    CUDA_CHECK(cudaDeviceSynchronize());
     CUDA_CHECK(cudaFreeHost(buffer->context));
     ggml_backend_account_allocation(GGML_BACKEND_ALLOCATION_PINNED, buffer->size, true);
 }
@@ -3863,6 +3865,7 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
 
 static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
     bool graph_evaluated_or_captured = false;
+    const bool qsa_cuda_profile = getenv("LLAMA_QSA_CUDA_NODE_PROFILE") != nullptr;
 
     // flag used to determine whether it is an integrated_gpu
     const bool integrated            = ggml_cuda_info().devices[cuda_ctx->device].integrated;
@@ -4046,7 +4049,16 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 GGML_UNUSED(integrated);
 #endif  // NDEBUG
 
+                const int64_t node_start = qsa_cuda_profile ? ggml_time_us() : 0;
                 bool ok = ggml_cuda_compute_forward(*cuda_ctx, node);
+                if (qsa_cuda_profile) {
+                    const int64_t elapsed = ggml_time_us() - node_start;
+                    if (elapsed >= 50000) {
+                        GGML_LOG_INFO("QSA_CUDA_NODE name=%s op=%s elapsed_us=%lld graph=%d capture=%d\n",
+                                node->name, ggml_op_name(node->op), (long long) elapsed, use_cuda_graph,
+                                cuda_graph_update_required);
+                    }
+                }
                 if (!ok) {
                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
                 }

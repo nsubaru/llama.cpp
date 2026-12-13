@@ -86,5 +86,10 @@ struct llama_memory_range {
 
 using llama_memory_ranges = std::vector<llama_memory_range>;
 
+struct llama_prefetch_stats {
+    size_t merged_ranges = 0;
+    size_t merged_bytes = 0;
+};
+
 // Prefetch the host pages covering these memory ranges.
-void llama_prefetch(llama_memory_ranges mr);
+void llama_prefetch(llama_memory_ranges mr, llama_prefetch_stats * stats = nullptr);

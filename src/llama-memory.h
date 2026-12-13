@@ -30,6 +30,12 @@ struct llama_memory_params {
     llama_memory_t mem_other;
     uint32_t n_ctx_initial = 0;
     uint32_t n_ctx_max = 0;
+    bool qsa_prefill_shared = false;
+    bool qsa_prefill_deferred = false;
+    bool qsa_prefill_masked = false;
+    bool qsa_prefill_adaptive = false;
+    uint32_t qsa_kv_cache_max_mib = 0;
+    uint32_t qsa_tail_max_tokens = 0;
     std::vector<llama_kv_cache *> * caches = nullptr;
 
     // only simulate the memory allocations

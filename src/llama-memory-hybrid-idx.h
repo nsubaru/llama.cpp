@@ -7,6 +7,8 @@
 #include <memory>
 #include <vector>
 
+struct llama_qsa_cache_stats;
+
 //
 // llama_memory_hybrid_idx
 //
@@ -16,6 +18,18 @@
 
 class llama_memory_hybrid_idx : public llama_memory_hybrid {
 public:
+    struct qsa_cache_view {
+        ggml_tensor * k = nullptr;
+        ggml_tensor * v = nullptr;
+        ggml_tensor * rows = nullptr;
+        ggml_tensor * dependency = nullptr;
+    };
+
+    struct qsa_tail_maps {
+        ggml_tensor * rows = nullptr;
+        ggml_tensor * slots = nullptr;
+    };
+
     llama_memory_hybrid_idx(
         const llama_model & model,
                      bool   no_alloc,
@@ -40,7 +54,10 @@ public:
     const layer_filter_cb & filter_attn,
     const layer_filter_cb & filter_recr,
                             /* the indexer cache exists only if this is given */
-    const layer_filter_cb & filter_idx, const llama_memory_params & allocation = {});
+    const layer_filter_cb & filter_idx, const llama_memory_params & allocation = {},
+    std::optional<bool> offload_attn = std::nullopt,
+    std::optional<bool> offload_recr = std::nullopt,
+    std::optional<bool> offload_idx = std::nullopt);
 
     // Defined out of line because kpool_layout is incomplete here.
     ~llama_memory_hybrid_idx();
@@ -68,6 +85,33 @@ public:
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
 
+    std::map<ggml_backend_buffer_type_t, size_t> qsa_cache_plan(uint32_t budget_mib) const;
+    std::map<ggml_backend_buffer_type_t, size_t> qsa_cache_current() const;
+    llama_qsa_cache_stats qsa_cache_stats() const;
+    bool qsa_cache_resize(uint32_t budget_mib);
+    std::map<ggml_backend_buffer_type_t, size_t> qsa_prefill_workspace_current() const;
+    std::map<ggml_backend_buffer_type_t, size_t> qsa_prefill_workspace_plan(uint32_t capacity) const;
+    bool qsa_prefill_workspace_resize(uint32_t capacity);
+    std::map<ggml_backend_buffer_type_t, size_t> qsa_tail_current() const;
+    std::map<ggml_backend_buffer_type_t, size_t> qsa_tail_plan(uint32_t capacity) const;
+    bool qsa_tail_resize(uint32_t capacity);
+    bool has_qsa_tail(int32_t il) const;
+    void qsa_tail_prepare(const ggml_tensor * idxs, const llama_ubatch * ubatch);
+    bool qsa_tail_has_pending() const;
+    void qsa_tail_abort_pending();
+    void qsa_tail_capture();
+    ggml_tensor * build_qsa_tail_capture(ggml_context * ctx, ggml_backend_sched_t sched, ggml_backend_t backend_cpu,
+            int32_t il, ggml_tensor * current_k, ggml_tensor * current_v, ggml_tensor * dependency);
+    qsa_tail_maps build_qsa_tail_maps(ggml_context * ctx, ggml_backend_sched_t sched, ggml_backend_t backend_cpu,
+            int32_t il, ggml_tensor * selected, ggml_tensor * written);
+    ggml_tensor * get_qsa_tail_k(int32_t il) const;
+    ggml_tensor * get_qsa_tail_v(int32_t il) const;
+    void qsa_tail_commit(llama_seq_id seq_id, llama_pos keep);
+    void qsa_tail_publish_all();
+    void qsa_tail_invalidate();
+    void qsa_cache_mark_writes(const ggml_tensor * k_idxs, const ggml_tensor * v_idxs);
+    void qsa_cache_invalidate();
+
     // state write/load
 
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
@@ -78,6 +122,15 @@ public:
     //
 
     llama_kv_cache * get_mem_idx() const;   // nullptr when the model carries no indexer
+
+    qsa_cache_view build_qsa_cache(ggml_context * ctx, ggml_backend_sched_t sched, ggml_backend_t backend_cpu,
+            int32_t il, ggml_tensor * k, ggml_tensor * v, ggml_tensor * rows,
+            ggml_tensor * write_k, ggml_tensor * write_v, ggml_tensor * predecessor = nullptr);
+    bool has_qsa_prefill_workspace() const;
+    qsa_cache_view build_qsa_prefill_workspace(ggml_context * ctx, ggml_backend_sched_t sched, ggml_backend_t backend_cpu,
+            ggml_tensor * k, ggml_tensor * v, ggml_tensor * rows, ggml_tensor * write_k, ggml_tensor * write_v);
+    qsa_cache_view build_qsa_full_layer_upload(ggml_context * ctx, ggml_backend_sched_t sched, ggml_backend_t backend_cpu,
+            ggml_tensor * k, ggml_tensor * v, ggml_tensor * write_k, ggml_tensor * write_v);
 
     // The model's indexer pool size.
     uint32_t get_kpool() const { return hparams_idx.indexer_kpool; }
@@ -110,6 +163,14 @@ public:
     void mem_idx_stale_clear() { mem_idx_stale.fill(POS_CLEAN); }
 
 private:
+    struct qsa_cache_layer;
+    struct qsa_tail_layer;
+    std::vector<std::unique_ptr<qsa_cache_layer>> qsa_cache_layers;
+    std::vector<std::unique_ptr<qsa_tail_layer>> qsa_tail_layers;
+    std::unique_ptr<qsa_cache_layer> qsa_prefill_workspace;
+    uint32_t qsa_prefill_workspace_sequences = 0;
+    uint32_t qsa_cache_budget_layers = 0;
+
     // forget seq_id (all of it if seq_id < 0) in every cache at once, so a failed restore cannot leave the caches out of step
     // seq_id < 0 drops the whole context, as the caches themselves do on a failed restore
     void state_drop(llama_seq_id seq_id);
@@ -189,6 +250,27 @@ public:
 
     // nullptr with no indexer
     const llama_kv_cache_context * get_idx() const;
+
+    llama_memory_hybrid_idx::qsa_cache_view build_qsa_cache(ggml_context * ctx, ggml_backend_sched_t sched,
+            ggml_backend_t backend_cpu, int32_t il, ggml_tensor * k, ggml_tensor * v, ggml_tensor * rows,
+            ggml_tensor * write_k, ggml_tensor * write_v, ggml_tensor * predecessor = nullptr) const;
+    bool has_qsa_prefill_workspace() const;
+    bool has_qsa_tail(int32_t il) const;
+    ggml_tensor * build_qsa_tail_capture(ggml_context * ctx, ggml_backend_sched_t sched, ggml_backend_t backend_cpu,
+            int32_t il, ggml_tensor * current_k, ggml_tensor * current_v, ggml_tensor * dependency) const;
+    llama_memory_hybrid_idx::qsa_tail_maps build_qsa_tail_maps(ggml_context * ctx, ggml_backend_sched_t sched,
+            ggml_backend_t backend_cpu, int32_t il, ggml_tensor * selected, ggml_tensor * written) const;
+    ggml_tensor * get_qsa_tail_k(int32_t il) const;
+    ggml_tensor * get_qsa_tail_v(int32_t il) const;
+    llama_memory_hybrid_idx::qsa_cache_view build_qsa_prefill_workspace(ggml_context * ctx, ggml_backend_sched_t sched,
+            ggml_backend_t backend_cpu, ggml_tensor * k, ggml_tensor * v, ggml_tensor * rows,
+            ggml_tensor * write_k, ggml_tensor * write_v) const;
+    llama_memory_hybrid_idx::qsa_cache_view build_qsa_full_layer_upload(ggml_context * ctx, ggml_backend_sched_t sched,
+            ggml_backend_t backend_cpu,
+            ggml_tensor * k, ggml_tensor * v, ggml_tensor * write_k, ggml_tensor * write_v) const;
+
+    void qsa_cache_mark_writes(const ggml_tensor * k_idxs, const ggml_tensor * v_idxs) const;
+    void qsa_tail_prepare(const ggml_tensor * idxs, const llama_ubatch * ubatch) const;
 
     // streams in the current slot info, the `ns` of get_k/get_v; 1 if unified
     uint32_t get_n_stream() const;

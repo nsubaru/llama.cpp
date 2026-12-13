@@ -1029,6 +1029,9 @@ struct llama_model {
     llama_split_mode split_mode() const;
     bool host_buffers_allowed() const;
     bool no_alloc() const;
+    bool groups_qwen4_dense_layers() const { return params.experimental_group_qwen4_dense_layers; }
+    // A retained bank must never match a new model loaded at a recycled address.
+    std::shared_ptr<const uint8_t> dense_bank_identity;
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 

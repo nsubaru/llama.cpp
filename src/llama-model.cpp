@@ -1846,6 +1846,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     const int n_gpu_layers = this->n_gpu_layers();
 
     ml.group_qwen4_dense_layers = params.experimental_group_qwen4_dense_layers && arch == LLM_ARCH_QWEN4EXP;
+    if (ml.group_qwen4_dense_layers && !params.no_alloc) {
+        dense_bank_identity = std::make_shared<const uint8_t>(0);
+    }
 
     const bool use_mmap_buffer = true;
 
@@ -3547,7 +3550,10 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* unified           */ cparams.kv_unified,
                             /* filter_attn       */ std::move(filter_attn),
                             /* filter_recr       */ std::move(filter_recr),
-                            /* filter_idx        */ std::move(filter_idx), params);
+                            /* filter_idx        */ std::move(filter_idx), params,
+                            /* offload_attn      */ arch == LLM_ARCH_QWEN4EXP && cparams.qsa_attn_cpu ? false : cparams.offload_kqv,
+                            /* offload_recr      */ cparams.offload_kqv,
+                            /* offload_idx       */ cparams.offload_kqv);
                     } else {
                         res = new llama_memory_hybrid(
                             /* model             */ *this,

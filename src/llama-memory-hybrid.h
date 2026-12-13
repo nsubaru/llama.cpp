@@ -7,6 +7,7 @@
 #include "llama-memory-recurrent.h"
 
 #include <memory>
+#include <optional>
 #include <vector>
 
 //
@@ -40,7 +41,9 @@ public:
                      bool   unified,
                             /* layer filters */
     const layer_filter_cb & filter_attn = nullptr,
-    const layer_filter_cb & filter_recr = nullptr, const llama_memory_params & allocation = {});
+    const layer_filter_cb & filter_recr = nullptr, const llama_memory_params & allocation = {},
+    std::optional<bool> offload_attn = std::nullopt,
+    std::optional<bool> offload_recr = std::nullopt);
 
     ~llama_memory_hybrid() = default;
 

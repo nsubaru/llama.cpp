@@ -149,6 +149,28 @@ static bool ggml_cuda_copy_tensor_n(int device, cudaMemcpyKind direction,
     if (end - begin > max_staging_bytes) {
         return false;
     }
+    // The QSA cache supplies an owned pinned span whose lifetime extends through this call.
+    // Copy it directly when requested, avoiding a second pinned allocation and CPU repack.
+    // This path still waits for DMA before its caller can refill the span.
+    const char * direct_pinned_text = getenv("GGML_CUDA_BATCH_USE_PINNED_SOURCE");
+    if (!to_host && direct_pinned_text && atoi(direct_pinned_text) != 0) {
+        cudaPointerAttributes first_attributes = {};
+        cudaPointerAttributes last_attributes = {};
+        const cudaError_t first_status = cudaPointerGetAttributes(&first_attributes, (const void *) begin);
+        const cudaError_t last_status = cudaPointerGetAttributes(&last_attributes, (const void *) (end - 1));
+        if (first_status == cudaSuccess && last_status == cudaSuccess &&
+                first_attributes.type == cudaMemoryTypeHost && last_attributes.type == cudaMemoryTypeHost) {
+            for (size_t i = 0; i < n_tensors; ++i) {
+                if (sizes[i]) {
+                    CUDA_CHECK(cudaMemcpyAsync((char *) tensors[i]->data + offsets[i], data[i], sizes[i],
+                            cudaMemcpyHostToDevice, cudaStreamPerThread));
+                }
+            }
+            CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+            return true;
+        }
+        (void) cudaGetLastError();
+    }
     ggml_cuda_batch_copy_staging staging(end - begin);
     if (!staging.host) {
         return false;
