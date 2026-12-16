@@ -2719,6 +2719,60 @@ static int32_t mtmd_fish_s2_ref_encode(mtmd_context * ctx, const mtmd_audio_toke
     return 0;
 }
 
+// Both speaker encoders take a padded mono waveform and produce one row per codec frame.
+// Bound the convolution workspace to 30 s. Replay a few seconds of causal context at
+// each join, discarding the duplicate rows and (for fish_s2) the matching frame codes.
+static int32_t mtmd_waveform_ref_encode(mtmd_context * ctx, const mtmd_audio_tokens * audio, std::vector<float> & out_embd) {
+    const auto & hp = ctx->ctx_a->model.hparams;
+    const bool fish = ctx->ctx_a->model.proj_type == PROJECTOR_TYPE_FISH_S2_SPKENC;
+    const auto encode = fish ? mtmd_fish_s2_ref_encode : voxcpm2_ref_encode;
+    const size_t hop = hp.audio_samples_per_token();
+    const size_t window = 30 * hp.audio_sample_rate / hop;
+    const size_t history = 3 * hp.audio_sample_rate / hop;
+    if (audio->n_tokens <= window) {
+        return encode(ctx, audio, out_embd);
+    }
+
+    mtmd_image_f32_batch batch;
+    if (window <= history || !mtmd_audio_batch_prepare(ctx, audio->batch_f32, audio->source.get(), audio->source_idx, batch) ||
+        batch.entries.size() != 1 || batch.entries[0].get_ro_buf().size() != audio->n_tokens * hop) {
+        return 1;
+    }
+    const auto & pcm = batch.entries[0].get_ro_buf();
+    const size_t width = ctx->n_embd_out();
+    const size_t n_cb = fish ? ctx->ctx_a->model.gen_code_embd_w->ne[2] : 0;
+    std::vector<int32_t> codes;
+    out_embd.clear();
+    out_embd.reserve(audio->n_tokens * width);
+    codes.reserve(audio->n_tokens * n_cb);
+    for (size_t next = 0; next < audio->n_tokens; ) {
+        const size_t skip = std::min(next, history);
+        const size_t begin = next - skip;
+        const size_t end = std::min<size_t>(audio->n_tokens, begin + window);
+        mtmd_audio_tokens part;
+        part.n_tokens = (uint32_t) (end - begin);
+        part.batch_f32.is_audio = true;
+        auto & entry = part.batch_f32.entries.emplace_back();
+        entry.set_size({ (int) (part.n_tokens * hop), 1 }, true, true);
+        entry.cpy_buf(std::vector<float>(pcm.begin() + begin * hop, pcm.begin() + end * hop));
+
+        std::vector<float> rows;
+        if (encode(ctx, &part, rows) != 0 || rows.size() != part.n_tokens * width) {
+            return 1;
+        }
+        out_embd.insert(out_embd.end(), rows.begin() + skip * width, rows.end());
+        if (fish) {
+            const auto & tokens = ctx->gen_ref.tokens;
+            codes.insert(codes.end(), tokens.begin() + skip * n_cb, tokens.end());
+        }
+        next = end;
+    }
+    if (fish) {
+        ctx->gen_ref.tokens = std::move(codes);
+    }
+    return 0;
+}
+
 // qwen3tts: the speaker row, then one talker input row per reference frame
 // the reference codes go to ctx->gen_ref, so GEN_WAV continues from them, see mtmd_gen_state_set_ref()
 static int32_t mtmd_qwen3tts_ref_encode(mtmd_context * ctx, const mtmd_audio_tokens * audio_tokens, std::vector<float> & out_embd) {
@@ -2820,11 +2874,8 @@ static int32_t mtmd_encode_chunk_impl(mtmd_context * ctx, const mtmd_input_chunk
         if (ctx->ctx_a->model.proj_type == PROJECTOR_TYPE_CHATTERBOX_SPKENC) {
             return cbx_ref_encode(ctx, chunk->tokens_audio.get(), out_embd);
         }
-        if (ctx->ctx_a->model.proj_type == PROJECTOR_TYPE_VOXCPM2_SPKENC) {
-            return voxcpm2_ref_encode(ctx, chunk->tokens_audio.get(), out_embd);
-        }
-        if (ctx->ctx_a->model.proj_type == PROJECTOR_TYPE_FISH_S2_SPKENC) {
-            return mtmd_fish_s2_ref_encode(ctx, chunk->tokens_audio.get(), out_embd);
+        if (ctx->ctx_a->model.proj_type == PROJECTOR_TYPE_VOXCPM2_SPKENC || ctx->ctx_a->model.proj_type == PROJECTOR_TYPE_FISH_S2_SPKENC) {
+            return mtmd_waveform_ref_encode(ctx, chunk->tokens_audio.get(), out_embd);
         }
         if (ctx->ctx_a->model.proj_type == PROJECTOR_TYPE_QWEN3TTS_SPKENC && chunk->tokens_audio->batch_f32.entries.size() == 2) {
             return mtmd_qwen3tts_ref_encode(ctx, chunk->tokens_audio.get(), out_embd);

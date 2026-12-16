@@ -217,9 +217,9 @@ struct mtmd_hparams {
     // qwen3tts: the reference encoder mask is dense, so cost is quadratic in the clip
     static constexpr int32_t qwen3tts_max_ref_seconds = 30;
     // fish_s2: the codec encoder runs at 44.1 kHz, memory grows with the clip
-    static constexpr int32_t fish_s2_max_spk_seconds = 30;
+    static constexpr int32_t fish_s2_max_spk_seconds = 300;
     // voxcpm2: the AudioVAE encoder runs at 16 kHz, memory grows with the clip
-    static constexpr int32_t voxcpm2_max_spk_seconds = 30;
+    static constexpr int32_t voxcpm2_max_spk_seconds = 300;
     // zonos3: the reference uses the first 60 s
     static constexpr int32_t zonos3_max_spk_seconds = 60;
     int32_t seanet_n_stage    = 0;
